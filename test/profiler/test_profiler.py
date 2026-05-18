@@ -1720,6 +1720,17 @@ class TestProfiler(TestCase):
             profiler_stats.function_events_build_tree_call_duration_us, 0
         )
 
+    @skipIfTorchDynamo("profiler gets ignored if dynamo activated")
+    def test_tensor_dealloc_recorded(self):
+        with profile(activities=[ProfilerActivity.CPU]) as p:
+            with record_function("explicit_tensor_del"):
+                x = torch.empty((3, 4))
+                del x
+            gc.collect()
+
+        names = [e.name for e in p.events()]
+        self.assertIn("Tensor_dealloc", names)
+
     @unittest.skipIf(not kineto_available(), "Kineto is required")
     def test_module_hierarchy(self):
         class A(nn.Module):
@@ -3443,10 +3454,10 @@ class TestProfilerDevice(TestCase):
             stats,
             "cpu_memory_usage",
             allocs=["aten::rand", "aten::empty"],
-            deallocs=["[memory]"],
+            deallocs=["Tensor_dealloc"],
         )
         if device_type != "cpu":
-            check_metrics(stats, "device_memory_usage", deallocs=["[memory]"])
+            check_metrics(stats, "device_memory_usage", deallocs=["Tensor_dealloc"])
 
     def test_flops(self, device):
         device_type = device.split(":")[0]
