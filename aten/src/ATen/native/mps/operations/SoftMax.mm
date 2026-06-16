@@ -2,6 +2,7 @@
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/native/LinearAlgebraUtils.h>
 #include <ATen/native/mps/OperationUtils.h>
+#include <c10/util/env.h>
 #include <ATen/native/mps/kernels/SoftMaxKernel.h>
 
 #ifdef __OBJC__
@@ -31,7 +32,15 @@ static auto& lib = MetalShaderLibrary::getBundledLibrary();
 // correctness-required cases the Metal kernels do not cover (currently the
 // pre-macOS-15 ChannelsLast axis remapping). Keeping this as the normal path
 // is what eliminates the per-shape MPSGraph cache growth.
-static bool canUseMetalSoftmax(const Tensor& input, int64_t dim) {
+static bool canUseMetalSoftmax(const Tensor& input) {
+  // Escape hatch (also used by benchmarks/mps/bench_softmax.py for same-build
+  // A/B vs the kept MPSGraph path): force the MPSGraph route. Lets a user opt a
+  // workload back to MPSGraph without rebuilding if a shape regresses.
+  static const bool force_mpsgraph =
+      c10::utils::has_env("PYTORCH_MPS_FORCE_MPSGRAPH_SOFTMAX");
+  if (force_mpsgraph) {
+    return false;
+  }
   // SoftmaxParams holds 15 outer-dim slots (reduced dim + 15 outer = rank 16);
   // higher ranks would overflow the param block, so fall back to MPSGraph.
   return input.dim() > 0 && input.dim() <= 16;
@@ -292,7 +301,7 @@ TORCH_IMPL_FUNC(softmax_mps_out)
   int64_t dim_ = maybe_wrap_dim(dim, input.dim());
   TORCH_CHECK(dim_ >= 0 && dim_ < input.dim(), "Softmax:dim must be non-negative and less than input dimensions");
 
-  if (!mps::canUseMetalSoftmax(input, dim_)) {
+  if (!mps::canUseMetalSoftmax(input)) {
     mps::softmax_mps_out_graph(input, dim_, output_);
     return;
   }
@@ -540,7 +549,7 @@ TORCH_IMPL_FUNC(softmax_backward_mps_out)
   // write the wrong element size, so route dtype-mismatched cases to MPSGraph.
   bool bwd_dtypes_match =
       grad.scalar_type() == output.scalar_type() && grad_input_.scalar_type() == output.scalar_type();
-  if (!(bwd_dtypes_match && mps::canUseMetalSoftmax(output, dim_) && mps::canUseMetalSoftmax(grad, dim_))) {
+  if (!(bwd_dtypes_match && mps::canUseMetalSoftmax(output) && mps::canUseMetalSoftmax(grad))) {
     mps::softmax_backward_mps_out_graph(grad, output, dim_, grad_input_);
     return;
   }
