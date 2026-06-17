@@ -227,6 +227,21 @@ class TestBinaryUfuncs(TestCase):
                 expected = torch.lerp(xref, yref, wref).to(dtype)
                 self.assertEqual(actual, expected, atol=0.0, rtol=0.0)
 
+    def test_gcd_int_min(self):
+        for dtype in (torch.int8, torch.int16, torch.int32, torch.int64):
+            int_min = torch.iinfo(dtype).min
+            a = torch.tensor([int_min], dtype=dtype)
+            b = torch.tensor([124], dtype=dtype)
+            self.assertEqual(torch.gcd(a, b).item(), 4)
+
+    def test_gcd_int_min_larger_divisor(self):
+        for dtype in (torch.int8, torch.int16, torch.int32, torch.int64):
+            int_min = torch.iinfo(dtype).min
+            quarter = int_min // 4
+            a = torch.tensor([int_min], dtype=dtype)
+            b = torch.tensor([quarter], dtype=dtype)
+            self.assertEqual(torch.gcd(a, b).item(), -quarter)
+
 
 class TestBinaryUfuncsDevice(TestCase):
     # Generic tests for elementwise binary (AKA binary universal (u) functions (funcs))
