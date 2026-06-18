@@ -1244,8 +1244,10 @@ template <>
 
 template <std::integral T>
 inline T calc_gcd(T a, T b) {
-  // Use unsigned arithmetic to avoid UB when a or b is INT_MIN,
-  // where std::abs() overflows because |INT_MIN| > INT_MAX.
+  // Use unsigned arithmetic to avoid undefined behavior when a or b
+  // is INT_MIN, where std::abs() overflows because |INT_MIN| > INT_MAX.
+  // Note: gcd(INT_MIN, 0) returns INT_MIN (negative) because the true
+  // result |INT_MIN| is not representable in T. Same as NumPy.
   using U = std::make_unsigned_t<T>;
   U ua = (a < 0) ? -static_cast<U>(a) : static_cast<U>(a);
   U ub = (b < 0) ? -static_cast<U>(b) : static_cast<U>(b);

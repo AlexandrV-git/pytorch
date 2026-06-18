@@ -227,21 +227,6 @@ class TestBinaryUfuncs(TestCase):
                 expected = torch.lerp(xref, yref, wref).to(dtype)
                 self.assertEqual(actual, expected, atol=0.0, rtol=0.0)
 
-    def test_gcd_int_min(self):
-        for dtype in (torch.int8, torch.int16, torch.int32, torch.int64):
-            int_min = torch.iinfo(dtype).min
-            a = torch.tensor([int_min], dtype=dtype)
-            b = torch.tensor([124], dtype=dtype)
-            self.assertEqual(torch.gcd(a, b).item(), 4)
-
-    def test_gcd_int_min_larger_divisor(self):
-        for dtype in (torch.int8, torch.int16, torch.int32, torch.int64):
-            int_min = torch.iinfo(dtype).min
-            quarter = int_min // 4
-            a = torch.tensor([int_min], dtype=dtype)
-            b = torch.tensor([quarter], dtype=dtype)
-            self.assertEqual(torch.gcd(a, b).item(), -quarter)
-
 
 class TestBinaryUfuncsDevice(TestCase):
     # Generic tests for elementwise binary (AKA binary universal (u) functions (funcs))
@@ -3053,6 +3038,23 @@ class TestBinaryUfuncsDevice(TestCase):
             actual = torch.gcd(a, b)
             expected = np.gcd(a.cpu().numpy(), b.cpu().numpy())
             self.assertEqual(actual, expected)
+
+    @onlyNativeDeviceTypes
+    @dtypes(torch.int8, torch.int16, torch.int32, torch.int64)
+    def test_gcd_int_min(self, device, dtype):
+        int_min = torch.iinfo(dtype).min
+        a = torch.tensor([int_min], dtype=dtype, device=device)
+        b = torch.tensor([6], dtype=dtype, device=device)
+        self.assertEqual(torch.gcd(a, b).item(), 2)
+
+    @onlyNativeDeviceTypes
+    @dtypes(torch.int8, torch.int16, torch.int32, torch.int64)
+    def test_gcd_int_min_larger_divisor(self, device, dtype):
+        int_min = torch.iinfo(dtype).min
+        quarter = int_min // 4
+        a = torch.tensor([int_min], dtype=dtype, device=device)
+        b = torch.tensor([quarter], dtype=dtype, device=device)
+        self.assertEqual(torch.gcd(a, b).item(), -quarter)
 
     @onlyNativeDeviceTypes
     @dtypes(torch.int16, torch.int32, torch.int64)
