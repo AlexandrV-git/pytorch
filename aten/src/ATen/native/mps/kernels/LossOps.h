@@ -11,3 +11,11 @@ struct FusedLossParams {
   float p1; // op scalar: clamp-hi
   uint32_t flag; // op flag: is_huber, ...
 };
+
+// Used by the standalone bce None-forward and backward kernels.
+struct BCEParams {
+  uint32_t N;
+  float scale; // backward: 1/N for Mean, else 1
+  uint32_t reduction; // ATen: 0=None, 1=Mean, 2=Sum
+  uint32_t has_weight;
+};
