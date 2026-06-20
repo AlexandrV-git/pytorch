@@ -348,6 +348,37 @@ and vtune profiler based using
 
 ## Debugging and anomaly detection
 
+When an error occurs during the backward pass, it can be difficult to trace
+back to the offending forward operation. Anomaly detection helps by:
+
+- Printing the traceback of the forward operation that created the failing
+  backward function.
+- Optionally raising an error when ``NaN`` values are detected during
+  backward computation (enabled by default).
+
+This module provides two context managers:
+
+- :class:`detect_anomaly` — enable anomaly detection with optional NaN checking.
+- :class:`set_detect_anomaly` — toggle anomaly detection on or off.
+
+:::{warning}
+Anomaly detection should only be enabled during debugging, as it adds
+significant overhead to both forward and backward passes.
+:::
+
+```{eval-rst}
+.. currentmodule:: torch.autograd.anomaly_mode
+```
+
+```{eval-rst}
+.. autosummary::
+    :toctree: generated
+    :nosignatures:
+
+    detect_anomaly
+    set_detect_anomaly
+```
+
 ```{eval-rst}
 .. autoclass:: detect_anomaly
 ```
@@ -357,14 +388,7 @@ and vtune profiler based using
 ```
 
 ```{eval-rst}
-.. autosummary::
-    :toctree: generated
-    :nosignatures:
-
-    grad_mode.set_multithreading_enabled
-    grad_mode.enforce_grad_layout_policy
-
-
+.. currentmodule:: torch.autograd
 ```
 
 ## Autograd graph
@@ -454,10 +478,6 @@ Also see {ref}`saved-tensors-hooks-doc`.
 % This module needs to be documented. Adding here in the meantime
 
 % for tracking purposes
-
-```{eval-rst}
-.. py:module:: torch.autograd.anomaly_mode
-```
 
 ```{eval-rst}
 .. py:module:: torch.autograd.forward_ad
