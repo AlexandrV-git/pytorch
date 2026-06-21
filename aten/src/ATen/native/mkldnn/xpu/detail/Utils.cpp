@@ -25,6 +25,15 @@ dnnl::memory make_onednn_memory(
   return make_onednn_memory(md, engine, const_cast<void*>(ptr));
 }
 
+dnnl::memory make_onednn_grouped_memory(
+    dnnl::memory::desc md,
+    dnnl::engine& engine,
+    void* ptr,
+    void* offs_ptr) {
+  return dnnl::sycl_interop::make_memory(
+      md, engine, dnnl::sycl_interop::memory_kind::usm, {ptr, offs_ptr});
+}
+
 dnnl::memory::format_tag get_dnnl_default_format(
     int ndims,
     bool is_channels_last,
@@ -89,6 +98,10 @@ dnnl::memory::data_type get_onednn_dtype(
       return dnnl::memory::data_type::f8_e4m3;
     case at::ScalarType::Float8_e5m2:
       return dnnl::memory::data_type::f8_e5m2;
+    case at::ScalarType::Float8_e8m0fnu:
+      return dnnl::memory::data_type::e8m0;
+    case at::ScalarType::Float4_e2m1fn_x2:
+      return dnnl::memory::data_type::f4_e2m1;
     default:
       if (!allow_undef) {
         TORCH_CHECK(

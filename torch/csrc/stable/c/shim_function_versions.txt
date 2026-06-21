@@ -13,6 +13,7 @@ StringOpaque: TORCH_VERSION_2_10_0
 aoti_torch_aten_full: TORCH_VERSION_2_10_0
 aoti_torch_aten_subtract_Tensor: TORCH_VERSION_2_10_0
 aoti_torch_cuda__scaled_grouped_mm: TORCH_VERSION_2_10_0
+aoti_torch_xpu__scaled_grouped_mm: TORCH_VERSION_2_10_0
 torch_c10_cuda_check_msg: TORCH_VERSION_2_10_0
 torch_c10_cuda_free_error_msg: TORCH_VERSION_2_10_0
 torch_call_dispatcher: TORCH_VERSION_2_10_0
