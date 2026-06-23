@@ -648,6 +648,16 @@ Tensor where(const Tensor& condition, const Tensor& self, const Tensor& other) {
 
 Tensor where(const Tensor& condition, const Scalar& self, const Tensor& other) {
   auto result_type = at::native::result_type(other, self);
+  // scalar_tensor for reduced-precision types uses a relaxed cast (no overflow
+  // check) to match torch.tensor() semantics. Verify the scalar is in range
+  // here so torch.where raises consistently with fill_/full_like on non-scalar
+  // tensors, which go through the kernel path that does use checked_convert.
+  if (isReducedFloatingType(result_type)) {
+    AT_DISPATCH_REDUCED_FLOATING_TYPES(
+        result_type, "where_scalar_bounds_check", [&] {
+          (void)self.to<scalar_t>();
+        });
+  }
   auto self_converted =
       at::scalar_tensor(self, other.options().dtype(result_type));
   auto other_converted = other.to(result_type);
@@ -656,6 +666,12 @@ Tensor where(const Tensor& condition, const Scalar& self, const Tensor& other) {
 
 Tensor where(const Tensor& condition, const Tensor& self, const Scalar& other) {
   auto result_type = at::native::result_type(self, other);
+  if (isReducedFloatingType(result_type)) {
+    AT_DISPATCH_REDUCED_FLOATING_TYPES(
+        result_type, "where_scalar_bounds_check", [&] {
+          (void)other.to<scalar_t>();
+        });
+  }
   auto other_converted =
       at::scalar_tensor(other, self.options().dtype(result_type));
   auto self_converted = self.to(result_type);

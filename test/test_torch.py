@@ -6155,6 +6155,30 @@ class TestTorchDeviceType(TestCase):
                         check_equal(torch.tensor(True), y, x)
 
 
+    @onlyNativeDeviceTypes
+    def test_where_scalar_fp16_overflow(self, device):
+        # torch.where(cond, overflowing_scalar, fp16_tensor) previously
+        # silently produced +/-Inf because scalar_tensor uses a relaxed cast
+        # for numel==1 tensors. The where implementation now checks for
+        # overflow explicitly to stay consistent with fill_/full_like.
+        cond = torch.tensor([True, False, True], device=device)
+        fp16 = torch.zeros(3, dtype=torch.float16, device=device)
+        overflow = 65507.0  # > float16 max (~65504)
+        err = "cannot be converted to type"
+
+        with self.assertRaisesRegex(RuntimeError, err):
+            torch.where(cond, overflow, fp16)
+        with self.assertRaisesRegex(RuntimeError, err):
+            torch.where(cond, fp16, overflow)
+        with self.assertRaisesRegex(RuntimeError, err):
+            torch.where(cond, -overflow, fp16)
+
+        # Values within float16 range must still work
+        result = torch.where(cond, 100.0, fp16)
+        self.assertEqual(result.dtype, torch.float16)
+        result = torch.where(cond, fp16, 100.0)
+        self.assertEqual(result.dtype, torch.float16)
+
     @skipIfTorchInductor("FIXME")
     def test_hook_remove(self, device):
         # Reference: https://github.com/pytorch/pytorch/issues/58354
