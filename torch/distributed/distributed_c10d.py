@@ -342,7 +342,7 @@ class Backend(str):  # noqa: SLOT000
         NCCL: ["cuda"],
         XCCL: ["xpu"],
         UCC: ["cpu", "cuda"],
-        MPI: ["cpu", "cuda"],
+        MPI: ["cpu", "cuda", "xpu"],
         FAKE: ["cpu", "cuda", "hpu", "xpu"],
     }
 
@@ -393,7 +393,7 @@ class Backend(str):  # noqa: SLOT000
                                            a process group options object as defined by the backend implementation.
             device (str or list of str, optional): device type this backend
                             supports, e.g. "cpu", "cuda", etc. If `None`,
-                            assuming both "cpu" and "cuda"
+                            assuming "cpu" and the current accelerator
 
         .. note:: This support of 3rd party backend is experimental and subject to change.
 
@@ -416,17 +416,17 @@ class Backend(str):  # noqa: SLOT000
 
         # Update device capability matrix in Backend class
         if devices is None:
-            # This is more of a backward support for groups like `threaded`:
-            # assume default devices "cpu" and "cuda", but warn
             warnings.warn(
                 f"Device capability of {name} unspecified, assuming `cpu` and "
-                "`cuda` or `xpu`. Please specify it via the `devices` argument of "
+                "the current accelerator. Please specify it via the `devices` argument of "
                 "`register_backend`.",
                 stacklevel=2,
             )
-            Backend.backend_capability[name.lower()] = (
-                ["cpu", "cuda", "xpu"] if torch.xpu.is_available() else ["cpu", "cuda"]
-            )
+            acc = torch.accelerator.current_accelerator()
+            if acc is not None:
+                Backend.backend_capability[name.lower()] = ["cpu", acc.type]
+            else:
+                Backend.backend_capability[name.lower()] = ["cpu", "cuda"]
         elif isinstance(devices, str):
             # Single device string specified. Simply convert to list.
             Backend.backend_capability[name.lower()] = [devices]
@@ -496,19 +496,19 @@ class BackendConfig:
                 self.device_backend_map[device] = Backend(backend)
         else:
             # User specified a single backend name whose device capability is
-            # unknown, assuming it can support the default devices of PyTorch
-            # (cpu and cuda)
+            # unknown, assuming it can support cpu and the current accelerator.
+            acc = torch._C._get_accelerator()
+            acc_type = acc.type if acc is not None else "cuda"
             warnings.warn(
                 f"Device capability of {backend} unknown, assuming `cpu` and "
-                "`cuda`. You can specify it in `device:backend` format in "
+                f"`{acc_type}`. You can specify it in `device:backend` format in "
                 "`init_process_group` call.",
                 stacklevel=2,
             )
             backend_val = Backend(backend)
             self.device_backend_map = {
                 "cpu": backend_val,
-                "cuda": backend_val,
-                "xpu": backend_val,
+                acc_type: backend_val,
             }
 
         logger.info("Using backend config: %s", self.device_backend_map)
