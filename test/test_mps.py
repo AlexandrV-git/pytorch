@@ -1516,6 +1516,51 @@ class TestMPS(TestCaseMPS):
 
         self.assertEqual(linear, linear_mps)
 
+    def test_linear_1d_weight_backward(self):
+        # Regression test for https://github.com/pytorch/pytorch/issues/187988
+        # linear() accepts a 1-D weight: it contracts and drops the last input
+        # dimension (the out_features == 1 case with the trailing output dim
+        # squeezed). Its backward used to feed the 1-D weight straight into
+        # mps_linear_backward, lowering grad_input/grad_weight to invalid
+        # vector-by-vector matmuls that failed MPSGraph verification with
+        #   'mps.matmul' op contracting dimensions differ N & K -> SIGABRT
+        # Compare MPS gradients against CPU for several input ranks and for both
+        # contiguous and non-contiguous grad_output.
+        def helper(shape, noncontiguous_grad):
+            in_features = shape[-1]
+            cpu_x = torch.randn(shape, dtype=torch.float32, requires_grad=True)
+            cpu_w = torch.randn(in_features, dtype=torch.float32, requires_grad=True)
+            mps_x = cpu_x.detach().clone().to("mps").requires_grad_()
+            mps_w = cpu_w.detach().clone().to("mps").requires_grad_()
+
+            cpu_out = F.linear(cpu_x, cpu_w)
+            mps_out = F.linear(mps_x, mps_w)
+            self.assertEqual(cpu_out, mps_out.cpu())
+
+            if noncontiguous_grad:
+                cpu_grad = torch.randn(cpu_out.shape + (2,), dtype=torch.float32)[..., 0]
+                self.assertFalse(cpu_grad.is_contiguous())
+            else:
+                cpu_grad = torch.randn_like(cpu_out)
+            mps_grad = cpu_grad.detach().clone().to("mps")
+
+            cpu_out.backward(cpu_grad)
+            mps_out.backward(mps_grad)
+
+            # grad_weight reduces over the (large) flattened batch dim, so MPS and
+            # CPU differ by float32 reduction-order noise; use the same tolerance
+            # as the other linear gradient checks in this file.
+            self.assertEqual(cpu_x.grad.size(), mps_x.grad.size())
+            self.assertEqual(cpu_x.grad, mps_x.grad.cpu(), atol=8e-04, rtol=10.4e-05)
+            self.assertEqual(cpu_w.grad.size(), mps_w.grad.size())
+            self.assertEqual(cpu_w.grad, mps_w.grad.cpu(), atol=8e-04, rtol=10.4e-05)
+
+        # 2D/3D/4D/5D input; (3840, 33) and (2, 1920, 33) match the magnitudes
+        # from the original report. 5D exercises the dim() > 4 reshape branch.
+        for shape in [(4, 8), (3840, 33), (2, 1920, 33), (1, 2, 2, 8), (2, 2, 2, 2, 8)]:
+            for noncontiguous_grad in [False, True]:
+                helper(shape, noncontiguous_grad)
+
     def test_linear_bias(self):
         def helper(bias_shape):
             device = "cpu"
