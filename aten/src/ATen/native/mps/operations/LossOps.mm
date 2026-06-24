@@ -1,6 +1,11 @@
 //  Copyright © 2022 Apple Inc.
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+#include <ATen/mps/MPSProfiler.h>
 #include <ATen/native/mps/OperationUtils.h>
+#include <ATen/native/mps/kernels/LossOps.h>
+#include <ATen/native/mps/kernels/ReduceOps.h>
+#include <ATen/native/mps/operations/BinaryKernel.h>
+#include <fmt/format.h>
 
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
@@ -8,20 +13,42 @@
 #else
 #include <ATen/ops/binary_cross_entropy_backward_native.h>
 #include <ATen/ops/binary_cross_entropy_native.h>
+#include <ATen/ops/empty.h>
+#include <ATen/ops/empty_like.h>
 #include <ATen/ops/huber_loss_backward_native.h>
 #include <ATen/ops/huber_loss_native.h>
+#include <ATen/ops/mean.h>
 #include <ATen/ops/mse_loss_backward_native.h>
 #include <ATen/ops/mse_loss_native.h>
+#include <ATen/ops/mul.h>
 #include <ATen/ops/nll_loss2d_backward_native.h>
 #include <ATen/ops/nll_loss2d_forward_native.h>
 #include <ATen/ops/nll_loss_backward_native.h>
 #include <ATen/ops/nll_loss_forward_native.h>
+#include <ATen/ops/result_type.h>
 #include <ATen/ops/smooth_l1_loss_backward_native.h>
 #include <ATen/ops/smooth_l1_loss_native.h>
+#include <ATen/ops/sum.h>
+
+#include <ATen/ops/huber_loss.h>
+#include <ATen/ops/huber_loss_backward.h>
+#include <ATen/ops/smooth_l1_loss.h>
+#include <ATen/ops/smooth_l1_loss_backward.h>
 #endif
 
+#include <torch/csrc/autograd/custom_function.h>
+
 namespace at::native {
+#ifndef PYTORCH_JIT_COMPILE_SHADERS
+static auto& mse_lib = mps::MetalShaderLibrary::getBundledLibrary();
+#else
+#include <ATen/native/mps/BinaryKernel_metallib.h>
+static auto& mse_lib = lib;
+#endif
+
 namespace mps {
+
+// Native Metal MSE loss path replaces the per-shape MPSGraph cache.
 
 static std::string reductionToString(int64_t reduction) {
   switch (reduction) {
@@ -34,23 +61,323 @@ static std::string reductionToString(int64_t reduction) {
   }
 }
 
-static MPSGraphTensor* reduceTensor(MPSGraphTensor* tensor,
-                                    int64_t reduction,
-                                    MPSGraph* mpsGraph,
-                                    NSUInteger axesCount) {
-  NSMutableArray<NSNumber*>* axes = [NSMutableArray<NSNumber*> arrayWithCapacity:axesCount];
-  for (NSUInteger i = 0; i < axesCount; i++)
-    axes[i] = @(i);
+// Generic two-stage fused pointwise-loss reduction (mean/sum) for mse/bce/
+// smooth_l1/huber: pass 1 emits float32 partials, pass 2 reuses sum_reduction.
+static constexpr uint32_t kFusedLossThreadsPerTG = 1024;
 
-  switch (reduction) {
-    case Reduction::Mean:
-      return [mpsGraph meanOfTensor:tensor axes:axes name:@"reductionMeanTensor"];
-    case Reduction::Sum:
-      return [mpsGraph reductionSumWithTensor:tensor axes:axes name:@"reductionSumTensor"];
-    default:
-      assert(reduction == Reduction::None);
-      return tensor;
+static void fused_loss_reduce(const std::string& op,
+                              const Tensor& input,
+                              const Tensor& target,
+                              const std::optional<Tensor>& weight,
+                              const Tensor& output,
+                              FusedLossParams params) {
+  // Pass 1 reads input and target as one dtype; promote both (and any weight) to
+  // the result dtype so a mixed fp16/fp32 input/target pair is not misread.
+  const auto dt = output.scalar_type();
+  auto in = input.to(dt).contiguous();
+  auto tgt = target.to(dt).contiguous();
+  std::optional<Tensor> w;
+  if (weight.has_value() && weight->defined()) {
+    w = weight->expand(input.sizes()).to(dt).contiguous();
   }
+
+  TORCH_CHECK(in.numel() <= std::numeric_limits<uint32_t>::max(),
+              "fused_loss_reduce: numel exceeds 32-bit kernel indexing");
+  const uint32_t numel = static_cast<uint32_t>(in.numel());
+  params.numel = numel;
+  params.has_weight = w.has_value() ? 1u : 0u;
+  // vec4 fast path is only valid when every operand's storage offset keeps the
+  // 16-byte alignment the reinterpret_cast<T4*> loads assume.
+  params.aligned = (in.storage_offset() % 4 == 0) && (tgt.storage_offset() % 4 == 0) &&
+      (!w.has_value() || w->storage_offset() % 4 == 0);
+
+  // Pass 2 reduces the partials in a single threadgroup, so cap the pool at the
+  // max threadgroup size.
+  uint32_t num_groups = (numel + kFusedLossThreadsPerTG - 1) / kFusedLossThreadsPerTG;
+  num_groups = std::clamp<uint32_t>(num_groups, 1u, MAX_THREADGROUP_SIZE);
+
+  Tensor partials = at::empty({static_cast<int64_t>(num_groups)}, in.options().dtype(kFloat));
+
+  // sum_reduction over the 1-D partials -> scalar output; p = numel folds the
+  // Mean divide in float32 (p = 0 for Sum leaves the accumulator untouched).
+  NormParams<> p2{};
+  p2.ndim = 1;
+  p2.reduction_size = num_groups;
+  p2.input_sizes[0] = num_groups;
+  p2.input_strides[0] = 1;
+  p2.output_sizes[0] = 1;
+  p2.output_strides[0] = 0;
+  p2.p = (params.reduction == Reduction::Mean) ? static_cast<float>(numel) : 0.0f;
+
+  const std::string p1name = fmt::format("fused_loss_pass1_{}_{}", op, scalarToMetalTypeString(in));
+  const std::string p2name = fmt::format("sum_reduction_float_{}", scalarToMetalTypeString(output));
+
+  MPSStream* stream = getCurrentMPSStream();
+  dispatch_sync_with_rethrow(stream->queue(), ^() {
+    @autoreleasepool {
+      id<MTLComputeCommandEncoder> ce = stream->commandEncoder();
+
+      auto ps1 = mse_lib.getPipelineStateForFunc(p1name);
+      getMPSProfiler().beginProfileKernel(ps1, op + "_fused_pass1", {in, tgt});
+      [ce setComputePipelineState:ps1];
+      mtl_setArgs(ce, in, tgt, w, partials, params); // w nulls buffer(2) when absent
+      [ce dispatchThreadgroups:MTLSizeMake(num_groups, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(kFusedLossThreadsPerTG, 1, 1)];
+      getMPSProfiler().endProfileKernel(ps1);
+
+      auto ps2 = mse_lib.getPipelineStateForFunc(p2name);
+      getMPSProfiler().beginProfileKernel(ps2, "sum_reduction_pass2", {partials});
+      [ce setComputePipelineState:ps2];
+      mtl_setArgs(ce, partials, output, p2);
+      uint32_t tpg2 = std::min<uint32_t>(MAX_THREADGROUP_SIZE, ((num_groups + 31u) / 32u) * 32u);
+      tpg2 = std::max<uint32_t>(tpg2, 32u);
+      [ce dispatchThreads:MTLSizeMake(tpg2, 1, 1) threadsPerThreadgroup:MTLSizeMake(tpg2, 1, 1)];
+      getMPSProfiler().endProfileKernel(ps2);
+    }
+  });
+}
+
+static constexpr uint32_t kBCEThreadsPerTG = 256;
+
+// Native BCE (forward None + backward) via standalone Metal kernels; mean/sum
+// forward reuses fused_loss_reduce. "loss" is grad_input on the backward pass.
+static Tensor& bce_loss_native(const Tensor& input,
+                               const Tensor& target,
+                               const std::optional<Tensor>& weight_opt,
+                               int64_t reduction,
+                               Tensor& loss,
+                               const std::optional<Tensor>& grad_output_opt,
+                               const std::string& op_name) {
+  TORCH_CHECK(target.is_same_size(input), op_name + ": target and input tensors must have identical shapes");
+  const bool is_bwd = grad_output_opt.has_value();
+  c10::MaybeOwned<Tensor> wmo = at::borrow_from_optional_tensor(weight_opt);
+  const Tensor& weight = *wmo;
+  loss.resize_((reduction == Reduction::None || is_bwd) ? target.sizes() : IntArrayRef({}));
+  TORCH_CHECK(loss.is_mps());
+  const uint32_t N = static_cast<uint32_t>(input.numel());
+  if (N == 0) {
+    if (!is_bwd && reduction != Reduction::None)
+      loss.fill_(reduction == Reduction::Mean ? std::numeric_limits<float>::quiet_NaN() : 0.0f);
+    return loss;
+  }
+
+  // Mean/Sum forward goes through the shared fused reduce (handles contiguity,
+  // promotion, weight expand, and the numel mean-divide).
+  if (!is_bwd && reduction != Reduction::None) {
+    FusedLossParams params{};
+    params.reduction = static_cast<uint32_t>(reduction);
+    params.p0 = 1e-7f;
+    params.p1 = 1.f - 1e-7f;
+    fused_loss_reduce("bce", input, target, weight_opt, loss, params);
+    return loss;
+  }
+
+  // None forward and backward use the standalone kernels: weight is read
+  // linearly over [0, N), so expand it to input shape and make it contiguous.
+  const float scale = (reduction == Reduction::Mean) ? 1.f / static_cast<float>(N) : 1.f;
+  BCEParams p{N, scale, static_cast<uint32_t>(reduction), weight.defined() ? 1u : 0u};
+  const std::string dt = scalarToMetalTypeString(input);
+  MPSStream* stream = getCurrentMPSStream();
+  const Tensor wt = weight.defined()
+      ? (weight.sizes() == input.sizes() ? weight.contiguous() : weight.expand_as(input).contiguous())
+      : input;
+  const Tensor input_c = input.contiguous();
+  const Tensor target_c = target.contiguous();
+  const bool need_loss_copy = !loss.is_contiguous();
+  Tensor loss_buf = need_loss_copy ? at::empty_like(loss, at::MemoryFormat::Contiguous) : loss;
+
+  if (is_bwd) {
+    const Tensor grad_out_c = grad_output_opt.value().contiguous();
+    dispatch_sync_with_rethrow(stream->queue(), ^() {
+      @autoreleasepool {
+        id<MTLComputeCommandEncoder> enc = stream->commandEncoder();
+        auto pso = mse_lib.getPipelineStateForFunc("bce_loss_bwd_" + dt);
+        getMPSProfiler().beginProfileKernel(pso, "bce_loss_bwd", {grad_out_c, input_c, target_c});
+        [enc setComputePipelineState:pso];
+        mtl_setArgs(enc, grad_out_c, input_c, target_c, wt, loss_buf, p);
+        [enc dispatchThreads:MTLSizeMake((N + 15u) / 16u, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(kBCEThreadsPerTG, 1, 1)];
+        getMPSProfiler().endProfileKernel(pso);
+      }
+    });
+  } else {
+    dispatch_sync_with_rethrow(stream->queue(), ^() {
+      @autoreleasepool {
+        id<MTLComputeCommandEncoder> enc = stream->commandEncoder();
+        auto pso = mse_lib.getPipelineStateForFunc("bce_loss_fwd_none_" + dt);
+        getMPSProfiler().beginProfileKernel(pso, "bce_loss_fwd_none", {input_c, target_c});
+        [enc setComputePipelineState:pso];
+        mtl_setArgs(enc, input_c, target_c, wt, loss_buf, p);
+        [enc dispatchThreads:MTLSizeMake((N + 3u) / 4u, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(kBCEThreadsPerTG, 1, 1)];
+        getMPSProfiler().endProfileKernel(pso);
+      }
+    });
+  }
+  stream->synchronize(SyncType::COMMIT);
+  if (need_loss_copy)
+    loss.copy_(loss_buf);
+  return loss;
+}
+
+static constexpr uint32_t kSmoothHuberThreadsPerTG = 256;
+
+// Native smooth_l1/huber forward. None reduction uses the standalone
+// smooth_huber_fwd_none kernel; mean/sum go through the shared fused reduce
+// (fp32 accumulate, numel mean-divide folded into pass 2).
+static void smooth_huber_fwd_metal(const Tensor& input,
+                                   const Tensor& target,
+                                   int64_t reduction,
+                                   float beta,
+                                   uint32_t is_huber,
+                                   const Tensor& output) {
+  // smooth_l1/huber are floating-point ops on CPU/CUDA (integral inputs raise);
+  // match that rather than silently promoting, so the kernels stay float-only.
+  TORCH_CHECK(
+      c10::isFloatingType(input.scalar_type()), "smooth_l1/huber loss not implemented for '", input.scalar_type(), "'");
+  if (input.numel() == 0 || target.numel() == 0) {
+    reduction == Reduction::Mean ? output.fill_(std::numeric_limits<float>::quiet_NaN()) : output.zero_();
+    return;
+  }
+
+  if (reduction != Reduction::None) {
+    FusedLossParams params{};
+    params.reduction = static_cast<uint32_t>(reduction);
+    params.p0 = beta;
+    params.flag = is_huber;
+    fused_loss_reduce("smooth_huber", input, target, std::nullopt, output, params);
+    return;
+  }
+
+  const Tensor input_c = input.contiguous();
+  const Tensor target_c = target.contiguous();
+  const bool need_out_copy = !output.is_contiguous();
+  Tensor out_buf = need_out_copy ? at::empty_like(output, at::MemoryFormat::Contiguous) : output;
+  const uint32_t N = static_cast<uint32_t>(input_c.numel());
+  SmoothHuberParams p{N, 1.f, static_cast<uint32_t>(reduction), beta, is_huber};
+  const std::string dt = scalarToMetalTypeString(input_c);
+  MPSStream* stream = getCurrentMPSStream();
+  dispatch_sync_with_rethrow(stream->queue(), ^() {
+    @autoreleasepool {
+      id<MTLComputeCommandEncoder> enc = stream->commandEncoder();
+      auto pso = mse_lib.getPipelineStateForFunc("smooth_huber_fwd_none_" + dt);
+      getMPSProfiler().beginProfileKernel(pso, "smooth_huber_fwd_none", {input_c, target_c});
+      [enc setComputePipelineState:pso];
+      mtl_setArgs(enc, input_c, target_c, out_buf, p);
+      [enc dispatchThreads:MTLSizeMake((N + 3u) / 4u, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(kSmoothHuberThreadsPerTG, 1, 1)];
+      getMPSProfiler().endProfileKernel(pso);
+    }
+  });
+  stream->synchronize(SyncType::COMMIT);
+  if (need_out_copy)
+    output.copy_(out_buf);
+}
+
+// Native smooth_l1/huber backward (grad_out scalar for reduce, per-elem for
+// none). scale folds the mean 1/N divide.
+static void smooth_huber_bwd_metal(const Tensor& grad_output,
+                                   const Tensor& input,
+                                   const Tensor& target,
+                                   int64_t reduction,
+                                   float beta,
+                                   uint32_t is_huber,
+                                   Tensor& grad_input) {
+  if (grad_input.numel() == 0)
+    return;
+  TORCH_CHECK(c10::isFloatingType(input.scalar_type()),
+              "smooth_l1/huber loss backward not implemented for '",
+              input.scalar_type(),
+              "'");
+  const Tensor g = grad_output.contiguous();
+  const Tensor i = input.contiguous();
+  const Tensor t = target.contiguous();
+  const bool need_gi_copy = !grad_input.is_contiguous();
+  Tensor gi = need_gi_copy ? at::empty_like(grad_input, at::MemoryFormat::Contiguous) : grad_input;
+  const uint32_t N = static_cast<uint32_t>(i.numel());
+  const float scale = (reduction == Reduction::Mean) ? 1.f / static_cast<float>(N) : 1.f;
+  SmoothHuberParams p{N, scale, static_cast<uint32_t>(reduction), beta, is_huber};
+  const std::string dt = scalarToMetalTypeString(i);
+  MPSStream* stream = getCurrentMPSStream();
+  dispatch_sync_with_rethrow(stream->queue(), ^() {
+    @autoreleasepool {
+      id<MTLComputeCommandEncoder> enc = stream->commandEncoder();
+      auto pso = mse_lib.getPipelineStateForFunc("smooth_huber_bwd_" + dt);
+      getMPSProfiler().beginProfileKernel(pso, "smooth_huber_bwd", {g, i, t});
+      [enc setComputePipelineState:pso];
+      mtl_setArgs(enc, g, i, t, gi, p);
+      [enc dispatchThreads:MTLSizeMake((N + 15u) / 16u, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(kSmoothHuberThreadsPerTG, 1, 1)];
+      getMPSProfiler().endProfileKernel(pso);
+    }
+  });
+  stream->synchronize(SyncType::COMMIT);
+  if (need_gi_copy)
+    grad_input.copy_(gi);
+}
+
+// Fused forward (writes loss + saved gradient factor) for the AutogradMPS
+// fusion fast path; only called for reduction=None.
+static std::tuple<Tensor, Tensor> huber_or_sl1_fwd_metal_sg(const Tensor& input,
+                                                            const Tensor& target,
+                                                            int64_t reduction,
+                                                            float beta,
+                                                            uint32_t is_huber) {
+  Tensor loss = at::empty_like(input); // only called for reduction=None
+  Tensor saved_dg = at::empty_like(input);
+  if (input.numel() == 0)
+    return {loss, saved_dg};
+  const uint32_t N = static_cast<uint32_t>(input.numel());
+  SmoothHuberParams p{N, 1.f, static_cast<uint32_t>(reduction), beta, is_huber};
+  const std::string dt = scalarToMetalTypeString(input);
+  const std::string fn_name = (is_huber ? "huber_fwd_sg_" : "smooth_l1_fwd_sg_") + dt;
+  Tensor input_c = input.contiguous();
+  Tensor target_c = target.contiguous();
+  MPSStream* stream = getCurrentMPSStream();
+  dispatch_sync_with_rethrow(stream->queue(), ^() {
+    @autoreleasepool {
+      id<MTLComputeCommandEncoder> enc = stream->commandEncoder();
+      auto pso = mse_lib.getPipelineStateForFunc(fn_name);
+      getMPSProfiler().beginProfileKernel(pso, fn_name, {input_c, target_c});
+      [enc setComputePipelineState:pso];
+      mtl_setArgs(enc, input_c, target_c, loss, saved_dg, p);
+      const uint32_t vec_n = 8u;
+      [enc dispatchThreads:MTLSizeMake((N + vec_n - 1u) / vec_n, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(kSmoothHuberThreadsPerTG, 1, 1)];
+      getMPSProfiler().endProfileKernel(pso);
+    }
+  });
+  stream->synchronize(SyncType::COMMIT);
+  return {loss, saved_dg};
+}
+
+static Tensor huber_or_sl1_bwd_metal_sg(const Tensor& grad_output,
+                                        const Tensor& saved_dg,
+                                        int64_t reduction,
+                                        float beta,
+                                        uint32_t is_huber) {
+  Tensor grad_in = at::empty_like(saved_dg);
+  const uint32_t N = static_cast<uint32_t>(saved_dg.numel());
+  const float scale = (reduction == Reduction::Mean) ? 1.f / static_cast<float>(N) : 1.f;
+  SmoothHuberParams p{N, scale, static_cast<uint32_t>(reduction), beta, is_huber};
+  const std::string dt = scalarToMetalTypeString(saved_dg);
+  const Tensor grad_out_c = grad_output.contiguous();
+  MPSStream* stream = getCurrentMPSStream();
+  dispatch_sync_with_rethrow(stream->queue(), ^() {
+    @autoreleasepool {
+      id<MTLComputeCommandEncoder> enc = stream->commandEncoder();
+      auto pso = mse_lib.getPipelineStateForFunc("huber_or_sl1_bwd_sg_" + dt);
+      getMPSProfiler().beginProfileKernel(pso, "huber_or_sl1_bwd_sg", {grad_out_c, saved_dg});
+      [enc setComputePipelineState:pso];
+      mtl_setArgs(enc, grad_out_c, saved_dg, grad_in, p);
+      const uint32_t vec_n = 8u;
+      [enc dispatchThreads:MTLSizeMake((N + vec_n - 1u) / vec_n, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(kSmoothHuberThreadsPerTG, 1, 1)];
+      getMPSProfiler().endProfileKernel(pso);
+    }
+  });
+  stream->synchronize(SyncType::COMMIT);
+  return grad_in;
 }
 
 static Tensor& mse_loss_backward_out_impl(const Tensor& grad_output,
@@ -62,218 +389,32 @@ static Tensor& mse_loss_backward_out_impl(const Tensor& grad_output,
   TORCH_CHECK(target.is_same_size(input), op_name + ": target and input tensors must have identical shapes")
   auto norm = reduction == Reduction::Mean ? 2. / static_cast<double>(input.numel()) : 2.;
 
+  // Empty input: gradient norm is 2/numel for mean (-> NaN as 2/0), else 0.
   if ((input.numel() == 0) || (target.numel() == 0) || (grad_output.numel() == 0)) {
     reduction == Reduction::Mean ? grad_input.fill_(std::numeric_limits<float>::quiet_NaN()) : grad_input.zero_();
     return grad_input;
   }
-  struct CachedGraph : public MPSCachedGraph {
-    CachedGraph(MPSGraph* graph) : MPSCachedGraph(graph) {}
-    MPSGraphTensor *inputTensor = nil, *targetTensor = nil;
-    MPSGraphTensor *gradInputTensor = nil, *gradOutputTensor = nil;
-  };
 
-  @autoreleasepool {
-    std::string key = op_name + reductionToString(reduction) + ":" + std::to_string(grad_input.sizes()[1]) +
-        getTensorsStringKey({input, target, grad_output});
-    auto cachedGraph = LookUpOrCreateCachedGraph<CachedGraph>(key, [&](auto mpsGraph, auto newCachedGraph) {
-      newCachedGraph->inputTensor = mpsGraphRankedPlaceHolder(mpsGraph, input);
-      newCachedGraph->targetTensor = mpsGraphRankedPlaceHolder(mpsGraph, target);
-      newCachedGraph->gradOutputTensor = mpsGraphRankedPlaceHolder(mpsGraph, grad_output);
-
-      MPSGraphTensor* normTensor = [mpsGraph constantWithScalar:norm dataType:[newCachedGraph->inputTensor dataType]];
-      MPSGraphTensor* diffTensor = [mpsGraph subtractionWithPrimaryTensor:newCachedGraph->inputTensor
-                                                          secondaryTensor:newCachedGraph->targetTensor
-                                                                     name:nil];
-      MPSGraphTensor* diffGradientTensor = [mpsGraph multiplicationWithPrimaryTensor:diffTensor
-                                                                     secondaryTensor:newCachedGraph->gradOutputTensor
-                                                                                name:nil];
-      newCachedGraph->gradInputTensor = [mpsGraph multiplicationWithPrimaryTensor:diffGradientTensor
-                                                                  secondaryTensor:normTensor
-                                                                             name:nil];
-    });
-    Placeholder inputPlaceholder = Placeholder(cachedGraph->inputTensor, input);
-    Placeholder targetPlaceholder = Placeholder(cachedGraph->targetTensor, target);
-    Placeholder gradInputPlaceholder = Placeholder(cachedGraph->gradInputTensor, grad_input);
-    Placeholder gradOutputPlaceholder = Placeholder(cachedGraph->gradOutputTensor, grad_output);
-
-    auto feeds = dictionaryFromPlaceholders(inputPlaceholder, targetPlaceholder, gradOutputPlaceholder);
-    runMPSGraph(getCurrentMPSStream(), cachedGraph->graph(), feeds, gradInputPlaceholder);
-  }
-
+  // grad_input = norm * (input - target) * grad_output, computed natively (no
+  // MPSGraph). The mse_backward kernel produces scaled_diff = norm * (input -
+  // target); the native Metal mul then multiplies by grad_output.
+  //
+  // The scaled product is staged in the PROMOTED compute dtype -- at::result_type
+  // over {input, target, grad_output} -- NOT input.options(). With a half input
+  // and a float target the promoted dtype is float, so the float target is never
+  // narrowed to half before the subtract (the bug that returned 0 / 0 for mixed-
+  // dtype mse, where the parent MPSGraph path hard-crashed). norm is the alpha;
+  // the kernel narrows the difference and the scaled product to that promoted
+  // dtype, mirroring the CPU kernel scalar * (self - t1) * t2
+  // (value.to<scalar_t>()). grad_output is a scalar for mean/sum (broadcast) and
+  // full-size for none (elementwise). The final at::mul_out casts to grad_inputs
+  // own dtype.
+  const auto compute_dtype = at::promoteTypes(at::result_type(input, target), grad_output.scalar_type());
+  Tensor scaled_diff = at::empty(input.sizes(), input.options().dtype(compute_dtype));
+  binary_op_kernel("mse_backward", input, target, scaled_diff, c10::Scalar(norm), compute_dtype);
+  at::mul_out(grad_input, scaled_diff, grad_output);
   return grad_input;
 }
-
-// namespace to localize the CachedGraph struct for Binary Cross Entropy
-namespace BCELoss {
-
-struct CachedGraph : public MPSCachedGraph {
-  CachedGraph(MPSGraph* graph) : MPSCachedGraph(graph) {}
-  MPSGraphTensor *inputTensor = nil, *targetTensor = nil;
-  // gradOutput only used on backward pass
-  MPSGraphTensor *weightTensor = nil, *gradOutputTensor = nil;
-  // lossTensor used for forward, and gradInputTensor for backward pass
-  union {
-    MPSGraphTensor* lossTensor = nil;
-    MPSGraphTensor* gradInputTensor;
-  };
-};
-
-static MPSGraphTensor* bce_forward_mps(CachedGraph* bceGraph) {
-  MPSGraph* mpsGraph = bceGraph->graph();
-  const auto inputType = [bceGraph->inputTensor dataType];
-
-  // Forward BCE: L = -w (y ln(x) + (1-y) ln(1-x))
-  MPSGraphTensor* one = [mpsGraph constantWithScalar:1.0 dataType:inputType];
-  // -100 is the hard limit value defined in BCELoss Spec. to clamp the log
-  MPSGraphTensor* neg100 = [mpsGraph constantWithScalar:-100.0 dataType:inputType];
-  // 1 - x
-  MPSGraphTensor* one_Input = [mpsGraph subtractionWithPrimaryTensor:one
-                                                     secondaryTensor:bceGraph->inputTensor
-                                                                name:nil];
-  // log(x)
-  MPSGraphTensor* logInput = [mpsGraph logarithmWithTensor:bceGraph->inputTensor name:nil];
-  // max(log(x), -100)
-  MPSGraphTensor* clampedLogInput = [mpsGraph maximumWithPrimaryTensor:logInput secondaryTensor:neg100 name:nil];
-  // log(1 - x)
-  MPSGraphTensor* log1_Input = [mpsGraph logarithmWithTensor:one_Input name:nil];
-  // max(log(1 - x), -100)
-  MPSGraphTensor* clampedLog1_Input = [mpsGraph maximumWithPrimaryTensor:log1_Input secondaryTensor:neg100 name:nil];
-  // (y - 1) resulted from -(1 - y)
-  MPSGraphTensor* target_1 = [mpsGraph subtractionWithPrimaryTensor:bceGraph->targetTensor
-                                                    secondaryTensor:one
-                                                               name:nil];
-  // (y - 1) * max(log(1 - x), -100)
-  MPSGraphTensor* target_1TimesLog1_Input = [mpsGraph multiplicationWithPrimaryTensor:target_1
-                                                                      secondaryTensor:clampedLog1_Input
-                                                                                 name:nil];
-  // y * max(log(x), -100)
-  MPSGraphTensor* targetTimesLogInput = [mpsGraph multiplicationWithPrimaryTensor:bceGraph->targetTensor
-                                                                  secondaryTensor:clampedLogInput
-                                                                             name:nil];
-  // ((y - 1) * max(log(1 - x), -100)) - (y * max(log(x), -100))
-  MPSGraphTensor* bceLoss = [mpsGraph subtractionWithPrimaryTensor:target_1TimesLog1_Input
-                                                   secondaryTensor:targetTimesLogInput
-                                                              name:nil];
-  return bceLoss;
-}
-
-static MPSGraphTensor* bce_backward_mps(CachedGraph* bceGraph) {
-  MPSGraph* mpsGraph = bceGraph->graph();
-  const auto inputType = [bceGraph->inputTensor dataType];
-
-  // Backward BCE: d(L)/d(x) = -w (y - x) / (x - x^2)
-  MPSGraphTensor* one = [mpsGraph constantWithScalar:1.0 dataType:inputType];
-  // epsilon used to clamp the grad input denominator
-  MPSGraphTensor* epsilon = [mpsGraph constantWithScalar:1e-12 dataType:inputType];
-  // 1 - x
-  MPSGraphTensor* one_Input = [mpsGraph subtractionWithPrimaryTensor:one
-                                                     secondaryTensor:bceGraph->inputTensor
-                                                                name:nil];
-  // x * (1 - x)
-  MPSGraphTensor* inputTimes1_Input = [mpsGraph multiplicationWithPrimaryTensor:bceGraph->inputTensor
-                                                                secondaryTensor:one_Input
-                                                                           name:nil];
-  // max(x * (1 - x), epsilon)
-  MPSGraphTensor* gradInputDenominator = [mpsGraph maximumWithPrimaryTensor:inputTimes1_Input
-                                                            secondaryTensor:epsilon
-                                                                       name:nil];
-  // (x - y)
-  MPSGraphTensor* input_target = [mpsGraph subtractionWithPrimaryTensor:bceGraph->inputTensor
-                                                        secondaryTensor:bceGraph->targetTensor
-                                                                   name:nil];
-  // (x - y) / max(x * (1 - x), epsilon)
-  MPSGraphTensor* inputDivGradInputDenom = [mpsGraph divisionWithPrimaryTensor:input_target
-                                                               secondaryTensor:gradInputDenominator
-                                                                          name:nil];
-  // gradOutput * (((x - y) / max(x * (1 - x), epsilon)))
-  MPSGraphTensor* gradInput = [mpsGraph multiplicationWithPrimaryTensor:bceGraph->gradOutputTensor
-                                                        secondaryTensor:inputDivGradInputDenom
-                                                                   name:nil];
-  return gradInput;
-}
-
-// Binary Cross Enropy (Forward/Backward BCELoss)
-// NOTE: "loss" tensor would be "grad_input" if it's a backward pass
-static Tensor& bce_loss_out_impl(const Tensor& input,
-                                 const Tensor& target,
-                                 const std::optional<Tensor>& weight_opt,
-                                 int64_t reduction,
-                                 Tensor& loss,
-                                 const std::optional<Tensor>& grad_output_opt,
-                                 const std::string& op_name) {
-  // TODO: add sanity check for the elements of input tensor to be within [0..1]
-  TORCH_CHECK(target.is_same_size(input), op_name + ": target and input tensors must have identical shapes")
-
-  c10::MaybeOwned<Tensor> weight_maybe_owned = at::borrow_from_optional_tensor(weight_opt);
-  c10::MaybeOwned<Tensor> grad_output_maybe_owned = at::borrow_from_optional_tensor(grad_output_opt);
-  const Tensor& weight = *weight_maybe_owned;
-  const Tensor& grad_output = *grad_output_maybe_owned;
-
-  loss.resize_((reduction == Reduction::None || grad_output.defined()) ? target.sizes() : IntArrayRef({}));
-  TORCH_CHECK(loss.is_mps());
-
-  @autoreleasepool {
-    std::string key = op_name + reductionToString(reduction) + getTensorsStringKey({input, target, weight});
-
-    auto cachedGraph = LookUpOrCreateCachedGraph<CachedGraph>(key, [&](auto mpsGraph, auto newCachedGraph) {
-      newCachedGraph->inputTensor = mpsGraphRankedPlaceHolder(mpsGraph, input);
-      newCachedGraph->targetTensor = mpsGraphRankedPlaceHolder(mpsGraph, target);
-
-      MPSGraphTensor* bceLossUnweighted = nil;
-      // if grad_output is defined, then it's a backward pass
-      if (grad_output.defined()) {
-        newCachedGraph->gradOutputTensor = mpsGraphRankedPlaceHolder(mpsGraph, grad_output);
-        bceLossUnweighted = bce_backward_mps(newCachedGraph);
-      } else {
-        bceLossUnweighted = bce_forward_mps(newCachedGraph);
-      }
-
-      MPSGraphTensor* bceLoss = bceLossUnweighted;
-      if (weight.defined()) {
-        newCachedGraph->weightTensor = mpsGraphRankedPlaceHolder(mpsGraph, weight);
-        bceLoss = [mpsGraph multiplicationWithPrimaryTensor:bceLossUnweighted
-                                            secondaryTensor:newCachedGraph->weightTensor
-                                                       name:nil];
-      }
-
-      if (grad_output.defined()) {
-        if (reduction == at::Reduction::Mean) {
-          MPSGraphTensor* inputNumel = [mpsGraph constantWithScalar:static_cast<double>(input.numel())
-                                                           dataType:[bceLoss dataType]];
-          newCachedGraph->gradInputTensor = [mpsGraph divisionWithPrimaryTensor:bceLoss
-                                                                secondaryTensor:inputNumel
-                                                                           name:nil];
-        } else {
-          newCachedGraph->gradInputTensor = bceLoss;
-        }
-      } else {
-        newCachedGraph->lossTensor = reduceTensor(bceLoss, reduction, mpsGraph, input.sizes().size());
-      }
-    });
-    Placeholder inputPlaceholder = Placeholder(cachedGraph->inputTensor, input);
-    Placeholder targetPlaceholder = Placeholder(cachedGraph->targetTensor, target);
-    Placeholder lossPlaceholder = Placeholder(cachedGraph->lossTensor, loss);
-
-    NSMutableDictionary* feeds = [[NSMutableDictionary new] autorelease];
-
-    feeds[inputPlaceholder.getMPSGraphTensor()] = inputPlaceholder.getMPSGraphTensorData();
-    feeds[targetPlaceholder.getMPSGraphTensor()] = targetPlaceholder.getMPSGraphTensorData();
-    if (weight.defined()) {
-      Placeholder weightPlaceholder = Placeholder(cachedGraph->weightTensor, weight);
-      feeds[weightPlaceholder.getMPSGraphTensor()] = weightPlaceholder.getMPSGraphTensorData();
-    }
-    if (grad_output.defined()) {
-      Placeholder gradOutputPlaceholder = Placeholder(cachedGraph->gradOutputTensor, grad_output);
-      feeds[gradOutputPlaceholder.getMPSGraphTensor()] = gradOutputPlaceholder.getMPSGraphTensorData();
-    }
-
-    runMPSGraph(getCurrentMPSStream(), cachedGraph->graph(), feeds, lossPlaceholder);
-  }
-
-  return loss;
-}
-
-} // namespace BCELoss
 
 static inline MPSGraphTensor* divisionNoNaN(MPSGraph* mpsGraph, MPSGraphTensor* divident, MPSGraphTensor* divisor) {
   auto* div = [mpsGraph divisionWithPrimaryTensor:divident
@@ -608,99 +749,6 @@ static void nllnd_loss_forward_impl(Tensor& output,
   return;
 }
 
-static void smooth_l1_loss_impl(const Tensor& input,
-                                const Tensor& target,
-                                const int64_t reduction,
-                                double beta,
-                                const Tensor& output,
-                                MPSShape* mpsInputShape,
-                                MPSShape* mpsOutputShape) {
-  struct CachedGraph : public MPSCachedGraph {
-    CachedGraph(MPSGraph* graph) : MPSCachedGraph(graph) {}
-    MPSGraphTensor* inputTensor_ = nil;
-    MPSGraphTensor* targetTensor_ = nil;
-    MPSGraphTensor* outputTensor_ = nil;
-  };
-
-  MPSStream* stream = getCurrentMPSStream();
-
-  @autoreleasepool {
-    MPSShape* input_shape = getMPSShape(input);
-    NSString* ns_shape_key = [[input_shape valueForKey:@"description"] componentsJoinedByString:@","];
-
-    std::string key = "smooth_l1_loss_impl:" + reductionToString(reduction) + ":" + [ns_shape_key UTF8String] + ":" +
-        std::to_string(beta) + ":" + getMPSTypeString(input) + ":" + getMPSTypeString(target);
-    auto cachedGraph = LookUpOrCreateCachedGraph<CachedGraph>(key, [&](auto mpsGraph, auto newCachedGraph) {
-      // smooth_l1_loss_mps:
-      // ln = 0.5 * ( xn - yn ) ^ 2 / beta,       if |xn - yn| < beta
-      //    = | xn - yn | - 0.5 * beta,           otherwise
-
-      MPSGraphTensor* inputTensor = mpsGraphUnrankedPlaceHolder(mpsGraph, getMPSDataType(input));
-      MPSGraphTensor* targetTensor = mpsGraphUnrankedPlaceHolder(mpsGraph, getMPSDataType(target));
-
-      // Setup tensors
-      MPSGraphTensor* mpsGraphHalfTensor = [mpsGraph constantWithScalar:0.5 dataType:inputTensor.dataType];
-      MPSGraphTensor* betaTensor = [mpsGraph constantWithScalar:beta dataType:inputTensor.dataType];
-      // 0.5 * beta
-      MPSGraphTensor* halfTensorMulBetaTensor = [mpsGraph constantWithScalar:beta * 0.5 dataType:inputTensor.dataType];
-      // Calculating first part of the equation:
-      // ln = 0.5(xn - yn)^2/beta, if |xn - yn| < beta
-
-      // xn - yn
-      MPSGraphTensor* diffTensor = [mpsGraph subtractionWithPrimaryTensor:inputTensor
-                                                          secondaryTensor:targetTensor
-                                                                     name:nil];
-
-      // | xn - yn |
-      MPSGraphTensor* diffAbsTensor = [mpsGraph absoluteWithTensor:diffTensor name:nil];
-
-      // | xn - yn | < beta
-      MPSGraphTensor* diffAbsLessThanBetaTensor = [mpsGraph lessThanWithPrimaryTensor:diffAbsTensor
-                                                                      secondaryTensor:betaTensor
-                                                                                 name:nil];
-
-      // ( xn - yn ) ^ 2
-      MPSGraphTensor* diffSquare = [mpsGraph squareWithTensor:diffTensor name:nil];
-
-      // 0.5 * ( xn - yn ) ^ 2
-      MPSGraphTensor* diffSquareMulHalfTensor = [mpsGraph multiplicationWithPrimaryTensor:diffSquare
-                                                                          secondaryTensor:mpsGraphHalfTensor
-                                                                                     name:nil];
-
-      // 0.5 * ( xn - yn ) ^ 2 / beta
-      MPSGraphTensor* loss1Temp = [mpsGraph divisionWithPrimaryTensor:diffSquareMulHalfTensor
-                                                      secondaryTensor:betaTensor
-                                                                 name:nil];
-
-      // Calculating second part of the equation:
-      // | xn - yn | - 0.5 * beta, if | xn - yn | >= beta
-
-      // | xn - yn | - 0.5 * beta
-      MPSGraphTensor* loss2Temp = [mpsGraph subtractionWithPrimaryTensor:diffAbsTensor
-                                                         secondaryTensor:halfTensorMulBetaTensor
-                                                                    name:nil];
-
-      MPSGraphTensor* lossTensor = [mpsGraph selectWithPredicateTensor:diffAbsLessThanBetaTensor
-                                                   truePredicateTensor:loss1Temp
-                                                  falsePredicateTensor:loss2Temp
-                                                                  name:@"lossTensor"];
-
-      MPSGraphTensor* outputTensor = reduceTensor(lossTensor, reduction, mpsGraph, 1);
-
-      newCachedGraph->inputTensor_ = inputTensor;
-      newCachedGraph->targetTensor_ = targetTensor;
-      newCachedGraph->outputTensor_ = outputTensor;
-    });
-
-    Placeholder inputPlaceholder = Placeholder(cachedGraph->inputTensor_, input, mpsInputShape);
-    Placeholder targetPlaceholder = Placeholder(cachedGraph->targetTensor_, target, mpsInputShape);
-    Placeholder outputPlaceholder = Placeholder(cachedGraph->outputTensor_, output, mpsOutputShape);
-
-    auto feeds = dictionaryFromPlaceholders(inputPlaceholder, targetPlaceholder);
-    runMPSGraph(stream, cachedGraph->graph(), feeds, outputPlaceholder);
-  }
-}
-
 static void smooth_l1_loss_template(const Tensor& input,
                                     const Tensor& target,
                                     const int64_t reduction,
@@ -710,42 +758,8 @@ static void smooth_l1_loss_template(const Tensor& input,
   TORCH_CHECK(input.is_mps());
   TORCH_CHECK(target.is_mps());
   TORCH_CHECK_NOT_IMPLEMENTED(input.scalar_type() != kLong, "MPS doesn't know how to do square_i64");
-  if ((input.numel() == 0) || (target.numel() == 0)) {
-    reduction == Reduction::Mean ? output.fill_(std::numeric_limits<float>::quiet_NaN()) : output.zero_();
-    return;
-  }
-  MPSShape* mpsInputShape = nil;
-  MPSShape* mpsOutputShape = nil;
-
-  // Determine the shape of the output
-  // If the reduction is 'mean' or 'sum', the output shape is a scalar,
-  // otherwise, the output shape is the same shape as input
-  if (reduction == Reduction::Mean || reduction == Reduction::Sum) {
-    // Output: scalar, if reduction is 'mean' or 'sum'
-    IntArrayRef input_shape = input.sizes();
-    int64_t num_input_dims = input_shape.size();
-    NSMutableArray<NSNumber*>* apparent_input_shape = [NSMutableArray<NSNumber*> arrayWithCapacity:1];
-    int64_t num_in_elements = 1;
-    for (int i = 0; i < num_input_dims; i++) {
-      num_in_elements *= input_shape[i];
-    }
-    apparent_input_shape[0] = [NSNumber numberWithInt:num_in_elements];
-
-    // Output is a single value in case reduction is set to mean or sum
-    NSMutableArray<NSNumber*>* apparent_out_shape = [NSMutableArray<NSNumber*> arrayWithCapacity:1];
-    apparent_out_shape[0] = @1;
-    mpsInputShape = apparent_input_shape;
-    mpsOutputShape = apparent_out_shape;
-  } else {
-    // Output: If reduction is 'none', then (N, *); same shape as the input
-    assert(reduction == Reduction::None);
-    mpsInputShape = getMPSShape(input);
-    mpsOutputShape = mpsInputShape;
-    // resize_tensor(&output);
-  }
   TORCH_CHECK(output.is_mps());
-
-  smooth_l1_loss_impl(input, target, reduction, beta, output, mpsInputShape, mpsOutputShape);
+  smooth_huber_fwd_metal(input, target, reduction, static_cast<float>(beta), 0u, output);
 }
 
 static void smooth_l1_loss_backward_impl(const Tensor& grad_output,
@@ -754,74 +768,8 @@ static void smooth_l1_loss_backward_impl(const Tensor& grad_output,
                                          int64_t reduction,
                                          double beta,
                                          Tensor& grad_input) {
-  if (grad_input.numel() == 0) {
-    return;
-  }
   TORCH_CHECK(beta >= 0, "smooth_l1_loss_backward does not support negative values for beta.");
-
-  struct CachedGraph : public MPSCachedGraph {
-    CachedGraph(MPSGraph* graph) : MPSCachedGraph(graph) {}
-    MPSGraphTensor* inputTensor_ = nil;
-    MPSGraphTensor* targetTensor_ = nil;
-    MPSGraphTensor* gradInputTensor_ = nil;
-    MPSGraphTensor* gradOutputTensor_ = nil;
-  };
-
-  @autoreleasepool {
-    std::string key = "smooth_l1_loss_backward" + getTensorsStringKey({input, grad_output, grad_input, target}) + ":" +
-        reductionToString(reduction) + ":" + std::to_string(beta);
-
-    auto cachedGraph = LookUpOrCreateCachedGraph<CachedGraph>(key, [&](auto mpsGraph, auto newCachedGraph) {
-      MPSGraphTensor* inputTensor = mpsGraphRankedPlaceHolder(mpsGraph, input);
-      MPSGraphTensor* targetTensor = mpsGraphRankedPlaceHolder(mpsGraph, target);
-      MPSGraphTensor* gradOutputTensor = mpsGraphRankedPlaceHolder(mpsGraph, grad_output);
-
-      MPSGraphTensor* betaTensor = [mpsGraph constantWithScalar:beta dataType:[inputTensor dataType]];
-      // xn - yn
-      MPSGraphTensor* diffTensor = [mpsGraph subtractionWithPrimaryTensor:inputTensor
-                                                          secondaryTensor:targetTensor
-                                                                     name:nil];
-      // | xn - yn |
-      MPSGraphTensor* diffAbsTensor = [mpsGraph absoluteWithTensor:diffTensor name:nil];
-      // | xn - yn | < beta
-      MPSGraphTensor* diffAbsLessThanBetaTensor = [mpsGraph lessThanWithPrimaryTensor:diffAbsTensor
-                                                                      secondaryTensor:betaTensor
-                                                                                 name:nil];
-      // ( xn - yn ) / beta
-      MPSGraphTensor* truePredicateTensor = [mpsGraph divisionWithPrimaryTensor:diffTensor
-                                                                secondaryTensor:betaTensor
-                                                                           name:nil];
-      // ( x - y ) / | x - y |
-      MPSGraphTensor* falsePredicateTensor = [mpsGraph divisionWithPrimaryTensor:diffTensor
-                                                                 secondaryTensor:diffAbsTensor
-                                                                            name:nil];
-
-      MPSGraphTensor* lossTensor = [mpsGraph selectWithPredicateTensor:diffAbsLessThanBetaTensor
-                                                   truePredicateTensor:truePredicateTensor
-                                                  falsePredicateTensor:falsePredicateTensor
-                                                                  name:@"lossTensor"];
-      MPSGraphTensor* outputTensor = lossTensor;
-      if (reduction == Reduction::Mean) {
-        MPSGraphTensor* numelTensor = [mpsGraph constantWithScalar:(double)input.numel()
-                                                          dataType:[lossTensor dataType]];
-        outputTensor = [mpsGraph divisionWithPrimaryTensor:lossTensor secondaryTensor:numelTensor name:nil];
-      }
-      MPSGraphTensor* gradInputTensor = [mpsGraph multiplicationWithPrimaryTensor:outputTensor
-                                                                  secondaryTensor:gradOutputTensor
-                                                                             name:nil];
-      newCachedGraph->inputTensor_ = inputTensor;
-      newCachedGraph->targetTensor_ = targetTensor;
-      newCachedGraph->gradInputTensor_ = gradInputTensor;
-      newCachedGraph->gradOutputTensor_ = gradOutputTensor;
-    });
-    Placeholder inputPlaceholder = Placeholder(cachedGraph->inputTensor_, input);
-    Placeholder targetPlaceholder = Placeholder(cachedGraph->targetTensor_, target);
-    Placeholder gradInputPlaceholder = Placeholder(cachedGraph->gradInputTensor_, grad_input);
-    Placeholder gradOutputPlaceholder = Placeholder(cachedGraph->gradOutputTensor_, grad_output);
-
-    auto feeds = dictionaryFromPlaceholders(inputPlaceholder, targetPlaceholder, gradOutputPlaceholder);
-    runMPSGraph(getCurrentMPSStream(), cachedGraph->graph(), feeds, gradInputPlaceholder);
-  }
+  smooth_huber_bwd_metal(grad_output, input, target, reduction, static_cast<float>(beta), 0u, grad_input);
 }
 
 } // namespace mps
@@ -836,71 +784,14 @@ Tensor& huber_loss_out_mps(const Tensor& input, const Tensor& target, int64_t re
   TORCH_CHECK_NOT_IMPLEMENTED(input.scalar_type() != kLong, "MPS doesn't know how to do square_i64");
   TORCH_CHECK_NOT_IMPLEMENTED(!c10::isComplexType(input.scalar_type()),
                               "huber_loss for complex is not supported for MPS");
-  TORCH_CHECK(delta > 0, "huber_loss does not support non-positive values for delta.")
-  TORCH_CHECK(target.is_same_size(input), op_name + ": target and input tensors must have identical shapes")
+  TORCH_CHECK(delta > 0, "huber_loss does not support non-positive values for delta.");
+  TORCH_CHECK(target.is_same_size(input), op_name + ": target and input tensors must have identical shapes");
   TORCH_CHECK(output.is_mps());
-
   if (reduction == Reduction::None)
     output.resize_(target.sizes());
-  if (reduction == Reduction::Sum)
+  else
     output.resize_({});
-  if (reduction == Reduction::Mean)
-    output.resize_({});
-
-  struct CachedGraph : public MPSCachedGraph {
-    CachedGraph(MPSGraph* graph) : MPSCachedGraph(graph) {}
-    MPSGraphTensor* inputTensor_ = nil;
-    MPSGraphTensor* targetTensor_ = nil;
-    MPSGraphTensor* outputTensor_ = nil;
-  };
-
-  @autoreleasepool {
-    std::string key = op_name + ":" + reductionToString(reduction) + ":" + std::to_string(delta) + ":" +
-        getTensorsStringKey({input, target});
-    auto cachedGraph = LookUpOrCreateCachedGraph<CachedGraph>(key, [&](auto mpsGraph, auto newCachedGraph) {
-      MPSGraphTensor* inputTensor = mpsGraphRankedPlaceHolder(mpsGraph, input);
-      MPSGraphTensor* targetTensor = mpsGraphRankedPlaceHolder(mpsGraph, target);
-
-      MPSDataType input_type = getMPSScalarType(input.scalar_type());
-      MPSGraphTensor* deltaTensor = [mpsGraph constantWithScalar:delta shape:@[ @1 ] dataType:input_type];
-      MPSGraphTensor* halfTensor = [mpsGraph constantWithScalar:.5f shape:@[ @1 ] dataType:input_type];
-
-      MPSGraphTensor* diffTensor = [mpsGraph subtractionWithPrimaryTensor:inputTensor
-                                                          secondaryTensor:targetTensor
-                                                                     name:nil];
-      MPSGraphTensor* absDiffTensor = [mpsGraph absoluteWithTensor:diffTensor name:nil];
-      MPSGraphTensor* firstCondTensor = [mpsGraph multiplicationWithPrimaryTensor:absDiffTensor
-                                                                  secondaryTensor:absDiffTensor
-                                                                             name:nil];
-      firstCondTensor = [mpsGraph multiplicationWithPrimaryTensor:firstCondTensor secondaryTensor:halfTensor name:nil];
-      MPSGraphTensor* secondCondTensor = [mpsGraph multiplicationWithPrimaryTensor:deltaTensor
-                                                                   secondaryTensor:halfTensor
-                                                                              name:nil];
-      secondCondTensor = [mpsGraph subtractionWithPrimaryTensor:absDiffTensor
-                                                secondaryTensor:secondCondTensor
-                                                           name:nil];
-      secondCondTensor = [mpsGraph multiplicationWithPrimaryTensor:deltaTensor
-                                                   secondaryTensor:secondCondTensor
-                                                              name:nil];
-      MPSGraphTensor* outputTensor =
-          [mpsGraph selectWithPredicateTensor:[mpsGraph lessThanOrEqualToWithPrimaryTensor:absDiffTensor
-                                                                           secondaryTensor:deltaTensor
-                                                                                      name:nil]
-                          truePredicateTensor:firstCondTensor
-                         falsePredicateTensor:secondCondTensor
-                                         name:nil];
-
-      newCachedGraph->inputTensor_ = inputTensor;
-      newCachedGraph->targetTensor_ = targetTensor;
-      newCachedGraph->outputTensor_ = reduceTensor(outputTensor, reduction, mpsGraph, input.sizes().size());
-    });
-    Placeholder inputPlaceholder = Placeholder(cachedGraph->inputTensor_, input);
-    Placeholder targetPlaceholder = Placeholder(cachedGraph->targetTensor_, target);
-    Placeholder outputPlaceholder = Placeholder(cachedGraph->outputTensor_, output);
-
-    auto feeds = dictionaryFromPlaceholders(inputPlaceholder, targetPlaceholder);
-    runMPSGraph(getCurrentMPSStream(), cachedGraph->graph(), feeds, outputPlaceholder);
-  }
+  mps::smooth_huber_fwd_metal(input, target, reduction, static_cast<float>(delta), 1u, output);
   return output;
 }
 
@@ -916,148 +807,43 @@ Tensor& huber_loss_backward_out_mps(const Tensor& grad_output,
                                     int64_t reduction,
                                     double delta,
                                     Tensor& grad_input) {
-  using namespace mps;
-  auto is_mean_reduction = reduction == Reduction::Mean;
-  auto input_numel = input.numel();
-
-  struct CachedGraph : public MPSCachedGraph {
-    CachedGraph(MPSGraph* graph) : MPSCachedGraph(graph) {}
-    MPSGraphTensor* gradOutputTensor_ = nil;
-    MPSGraphTensor* inputTensor_ = nil;
-    MPSGraphTensor* targetTensor_ = nil;
-    MPSGraphTensor* outputTensor_ = nil;
-  };
-
-  MPSStream* stream = getCurrentMPSStream();
-
-  @autoreleasepool {
-    MPSShape* input_shape = getMPSShape(input);
-    NSString* ns_shape_key = [[input_shape valueForKey:@"description"] componentsJoinedByString:@","];
-
-    std::string key = "huber_loss_backward_out_mps:" + reductionToString(reduction) + ":" + std::to_string(delta) +
-        ":" + [ns_shape_key UTF8String] + ":" + getMPSTypeString(input) + ":" + getMPSTypeString(target);
-    auto cachedGraph = LookUpOrCreateCachedGraph<CachedGraph>(key, [&](auto mpsGraph, auto newCachedGraph) {
-      MPSGraphTensor* gradOutputTensor =
-          mpsGraphRankedPlaceHolder(mpsGraph, getMPSDataType(grad_output), getMPSShape(grad_output));
-      MPSGraphTensor* inputTensor = mpsGraphRankedPlaceHolder(mpsGraph, getMPSDataType(input), input_shape);
-      MPSGraphTensor* targetTensor = mpsGraphRankedPlaceHolder(mpsGraph, getMPSDataType(target), getMPSShape(target));
-      MPSGraphTensor* isMeanReductionTensor =
-          [mpsGraph constantWithScalar:is_mean_reduction
-                              dataType:MPSDataTypeInt64]; // constant does not support MPSDataTypeBool
-      MPSGraphTensor* inputNumelTensor = [mpsGraph constantWithScalar:input_numel dataType:getMPSDataType(grad_output)];
-
-      MPSGraphTensor* normGradOutputTensor =
-          [mpsGraph selectWithPredicateTensor:isMeanReductionTensor
-                          truePredicateTensor:[mpsGraph divisionWithPrimaryTensor:gradOutputTensor
-                                                                  secondaryTensor:inputNumelTensor
-                                                                             name:nil]
-                         falsePredicateTensor:gradOutputTensor
-                                         name:nil];
-      MPSGraphTensor* deltaTensor = [mpsGraph constantWithScalar:delta
-                                                           shape:getMPSShape(target)
-                                                        dataType:getMPSDataType(target)];
-      MPSGraphTensor* diffTensor = [mpsGraph subtractionWithPrimaryTensor:inputTensor
-                                                          secondaryTensor:targetTensor
-                                                                     name:nil];
-      MPSGraphTensor* normGradOutputDeltaTensor = [mpsGraph multiplicationWithPrimaryTensor:normGradOutputTensor
-                                                                            secondaryTensor:deltaTensor
-                                                                                       name:nil];
-      // first condition: (input - target) <= -delta
-      // formula: -norm * grad_output * delta
-      MPSGraphTensor* firstCondTensor = [mpsGraph negativeWithTensor:normGradOutputDeltaTensor name:nil];
-      // second condition: (input - target) >= delta
-      // formula: norm * grad_output * delta
-      MPSGraphTensor* secondCondTensor = normGradOutputDeltaTensor;
-
-      // third condition: (input - target) within -delta to delta
-      // formula: norm * (input - target) * grad_output
-      MPSGraphTensor* thirdCondTensor = [mpsGraph multiplicationWithPrimaryTensor:normGradOutputTensor
-                                                                  secondaryTensor:diffTensor
-                                                                             name:nil];
-
-      MPSGraphTensor* secondThirdTensor =
-          [mpsGraph selectWithPredicateTensor:[mpsGraph greaterThanOrEqualToWithPrimaryTensor:diffTensor
-                                                                              secondaryTensor:deltaTensor
-                                                                                         name:nil]
-                          truePredicateTensor:secondCondTensor
-                         falsePredicateTensor:thirdCondTensor
-                                         name:nil];
-      MPSGraphTensor* outputTensor = [mpsGraph
-          selectWithPredicateTensor:[mpsGraph
-                                        lessThanOrEqualToWithPrimaryTensor:diffTensor
-                                                           secondaryTensor:[mpsGraph negativeWithTensor:deltaTensor
-                                                                                                   name:nil]
-                                                                      name:nil]
-                truePredicateTensor:firstCondTensor
-               falsePredicateTensor:secondThirdTensor
-                               name:nil];
-
-      newCachedGraph->gradOutputTensor_ = gradOutputTensor;
-      newCachedGraph->inputTensor_ = inputTensor;
-      newCachedGraph->targetTensor_ = targetTensor;
-      newCachedGraph->outputTensor_ = outputTensor;
-    });
-
-    Placeholder gradOutputPlaceholder = Placeholder(cachedGraph->gradOutputTensor_, grad_output);
-    Placeholder inputPlaceholder = Placeholder(cachedGraph->inputTensor_, input);
-    Placeholder targetPlaceholder = Placeholder(cachedGraph->targetTensor_, target);
-    Placeholder outputPlaceholder = Placeholder(cachedGraph->outputTensor_, grad_input);
-
-    auto feeds = dictionaryFromPlaceholders(gradOutputPlaceholder, inputPlaceholder, targetPlaceholder);
-    runMPSGraph(stream, cachedGraph->graph(), feeds, outputPlaceholder);
-  }
+  mps::smooth_huber_bwd_metal(grad_output, input, target, reduction, static_cast<float>(delta), 1u, grad_input);
   return grad_input;
 }
 
-// MSELoss
+// MSELoss: reduction=None uses the `mse` binary kernel; mean/sum use the fused
+// float32 GPU reduction (no MPSGraph -> no per-shape graph cache).
 TORCH_IMPL_FUNC(mse_loss_out_mps)(const Tensor& input, const Tensor& target, int64_t reduction, const Tensor& output_) {
   std::string op_name = "mse_loss_out_mps";
   using namespace mps;
+  // Empty input: mean is NaN (0/0), sum and none are 0. Matches CPU/CUDA.
   if ((input.numel() == 0) || (target.numel() == 0)) {
     reduction == Reduction::Mean ? output_.fill_(std::numeric_limits<float>::quiet_NaN()) : output_.zero_();
     return;
-  }
-  bool contiguousOutput = !needsGather(output_);
-  Tensor output = output_;
-  if (!contiguousOutput) {
-    output = output_.contiguous();
   }
 
   TORCH_CHECK(target.is_same_size(input), op_name + ": target and input tensors must have identical shapes");
   TORCH_CHECK(c10::isFloatingType(input.scalar_type()) && c10::isFloatingType(target.scalar_type()),
               op_name + ": only defined for floating types");
-  TORCH_CHECK(output.is_mps());
+  TORCH_CHECK(output_.is_mps());
 
-  struct CachedGraph : public MPSCachedGraph {
-    CachedGraph(MPSGraph* graph) : MPSCachedGraph(graph) {}
-    MPSGraphTensor* inputTensor = nil;
-    MPSGraphTensor* targetTensor = nil;
-    MPSGraphTensor* outputTensor = nil;
-  };
-
-  @autoreleasepool {
-    std::string key = op_name + reductionToString(reduction) + getTensorsStringKey({input, target});
-    auto cachedGraph = LookUpOrCreateCachedGraph<CachedGraph>(key, [&](auto mpsGraph, auto newCachedGraph) {
-      newCachedGraph->inputTensor = mpsGraphRankedPlaceHolder(mpsGraph, input);
-      newCachedGraph->targetTensor = mpsGraphRankedPlaceHolder(mpsGraph, target);
-
-      MPSGraphTensor* diffTensor = [mpsGraph subtractionWithPrimaryTensor:newCachedGraph->inputTensor
-                                                          secondaryTensor:newCachedGraph->targetTensor
-                                                                     name:nil];
-      MPSGraphTensor* diffSquareTensor = [mpsGraph squareWithTensor:diffTensor name:nil];
-      newCachedGraph->outputTensor = reduceTensor(diffSquareTensor, reduction, mpsGraph, input.sizes().size());
-    });
-    Placeholder inputPlaceholder = Placeholder(cachedGraph->inputTensor, input);
-    Placeholder targetPlaceholder = Placeholder(cachedGraph->targetTensor, target);
-    Placeholder outputPlaceholder = Placeholder(cachedGraph->outputTensor, contiguousOutput ? output_ : output);
-
-    auto feeds = dictionaryFromPlaceholders(inputPlaceholder, targetPlaceholder);
-    runMPSGraph(getCurrentMPSStream(), cachedGraph->graph(), feeds, outputPlaceholder);
+  if (reduction == Reduction::None) {
+    // (input - target)^2 written straight to the (possibly non-contiguous)
+    // structured output. exec_binary_kernel handles strided/broadcast inputs.
+    binary_op_kernel("mse", input, target, output_);
+    return;
   }
 
-  if (!contiguousOutput) {
-    output_.copy_(output);
-  }
+  // Mean/Sum: fused square-and-reduce in a single GPU pass (no materialized
+  // squared-difference temp). The kernel reads input and target in their own
+  // dtypes, computes (input - target)^2 in float32, threadgroup-reduces, and
+  // (for mean) divides by numel in float32 before casting to the output dtype.
+  // This matches the fused MPSGraph square+reduce that the materialize-then-
+  // at::sum path regressed against, and keeps the float32 accumulation so
+  // large-N fp16/bf16 does not overflow. output_ is a scalar tensor.
+  FusedLossParams params{};
+  params.reduction = static_cast<uint32_t>(reduction);
+  fused_loss_reduce("mse", input, target, std::nullopt, output_, params);
 }
 
 Tensor& mse_loss_backward_out_mps(const Tensor& grad_output,
@@ -1079,7 +865,7 @@ Tensor& binary_cross_entropy_out_mps(const Tensor& input,
                                      const std::optional<Tensor>& weight_opt,
                                      int64_t reduction,
                                      Tensor& loss) {
-  return mps::BCELoss::bce_loss_out_impl(input, target, weight_opt, reduction, loss, std::nullopt, __func__);
+  return mps::bce_loss_native(input, target, weight_opt, reduction, loss, std::nullopt, __func__);
 }
 
 Tensor binary_cross_entropy_mps(const Tensor& input,
@@ -1087,7 +873,7 @@ Tensor binary_cross_entropy_mps(const Tensor& input,
                                 const std::optional<Tensor>& weight_opt,
                                 int64_t reduction) {
   Tensor loss = at::empty_like(input);
-  return mps::BCELoss::bce_loss_out_impl(input, target, weight_opt, reduction, loss, std::nullopt, __func__);
+  return mps::bce_loss_native(input, target, weight_opt, reduction, loss, std::nullopt, __func__);
 }
 
 Tensor& binary_cross_entropy_backward_out_mps(const Tensor& grad_output,
@@ -1096,7 +882,7 @@ Tensor& binary_cross_entropy_backward_out_mps(const Tensor& grad_output,
                                               const std::optional<Tensor>& weight_opt,
                                               int64_t reduction,
                                               Tensor& grad_input) {
-  return mps::BCELoss::bce_loss_out_impl(input, target, weight_opt, reduction, grad_input, grad_output, __func__);
+  return mps::bce_loss_native(input, target, weight_opt, reduction, grad_input, grad_output, __func__);
 }
 
 Tensor binary_cross_entropy_backward_mps(const Tensor& grad_output,
@@ -1105,7 +891,7 @@ Tensor binary_cross_entropy_backward_mps(const Tensor& grad_output,
                                          const std::optional<Tensor>& weight_opt,
                                          int64_t reduction) {
   Tensor grad_input = at::empty_like(input);
-  return mps::BCELoss::bce_loss_out_impl(input, target, weight_opt, reduction, grad_input, grad_output, __func__);
+  return mps::bce_loss_native(input, target, weight_opt, reduction, grad_input, grad_output, __func__);
 }
 
 // SmoothL1Loss
@@ -1285,5 +1071,138 @@ Tensor nll_loss2d_backward_mps(const Tensor& grad_output,
   nll_loss2d_backward_out_mps(grad_output, self, target, weight, reduction, ignore_index, total_weight, grad_input);
   return grad_input;
 }
+
+// =============================================================================
+// AutogradMPS overrides -- dual-path fusion for huber/smooth_l1 losses.
+// For reduction=None and N >= kFusionMinNumel, the fused fwd_sg+bwd_sg pair
+// halves bwd memory traffic by caching the gradient factor. Otherwise we
+// take the standard structured kernel path (already optimized for mean/sum
+// via fused_loss_reduce, which accumulates in fp32 -- overflow-safe for
+// fp16/bf16).
+// =============================================================================
+namespace {
+
+static constexpr int64_t kFusionMinNumel = 1 << 20; // 1,048,576
+
+struct HuberLossMPSAutograd : public torch::autograd::Function<HuberLossMPSAutograd> {
+  static at::Tensor forward(torch::autograd::AutogradContext* ctx,
+                            const at::Tensor& input,
+                            const at::Tensor& target,
+                            int64_t reduction,
+                            double delta) {
+    at::AutoDispatchBelowAutograd guard;
+    if (reduction == at::Reduction::None && input.numel() >= kFusionMinNumel) {
+      auto [loss, saved_dg] =
+          at::native::mps::huber_or_sl1_fwd_metal_sg(input, target, reduction, static_cast<float>(delta), 1u);
+      ctx->save_for_backward({saved_dg, input, target});
+      ctx->saved_data["reduction"] = reduction;
+      ctx->saved_data["delta"] = delta;
+      ctx->saved_data["fused"] = true;
+      return loss;
+    }
+    auto loss = at::huber_loss(input, target, reduction, delta);
+    ctx->save_for_backward({input, target});
+    ctx->saved_data["reduction"] = reduction;
+    ctx->saved_data["delta"] = delta;
+    ctx->saved_data["fused"] = false;
+    return loss;
+  }
+  static torch::autograd::variable_list backward(torch::autograd::AutogradContext* ctx,
+                                                 torch::autograd::variable_list grads) {
+    auto saved = ctx->get_saved_variables();
+    auto reduction = ctx->saved_data["reduction"].toInt();
+    auto delta = ctx->saved_data["delta"].toDouble();
+    const bool fused = ctx->saved_data["fused"].toBool();
+    // Fast single-kernel backward for the common (non-double-backward) fused
+    // case. Under create_graph the saved_dg path is not differentiable, so fall
+    // through to the structured, differentiable backward using saved input/target.
+    if (fused && !at::GradMode::is_enabled()) {
+      at::AutoDispatchBelowAutograd guard;
+      auto grad_in =
+          at::native::mps::huber_or_sl1_bwd_metal_sg(grads[0], saved[0], reduction, static_cast<float>(delta), 1u);
+      return {grad_in, ctx->needs_input_grad(1) ? grad_in.neg() : at::Tensor(), at::Tensor(), at::Tensor()};
+    }
+    const at::Tensor& input = fused ? saved[1] : saved[0];
+    const at::Tensor& target = fused ? saved[2] : saved[1];
+    auto grad_in = at::huber_loss_backward(grads[0], input, target, reduction, delta);
+    at::Tensor grad_target;
+    if (ctx->needs_input_grad(1)) {
+      grad_target = at::huber_loss_backward(grads[0], target, input, reduction, delta);
+    }
+    return {grad_in, grad_target, at::Tensor(), at::Tensor()};
+  }
+};
+
+struct SmoothL1LossMPSAutograd : public torch::autograd::Function<SmoothL1LossMPSAutograd> {
+  static at::Tensor forward(torch::autograd::AutogradContext* ctx,
+                            const at::Tensor& input,
+                            const at::Tensor& target,
+                            int64_t reduction,
+                            double beta) {
+    at::AutoDispatchBelowAutograd guard;
+    if (reduction == at::Reduction::None && input.numel() >= kFusionMinNumel) {
+      auto [loss, saved_dg] =
+          at::native::mps::huber_or_sl1_fwd_metal_sg(input, target, reduction, static_cast<float>(beta), 0u);
+      ctx->save_for_backward({saved_dg, input, target});
+      ctx->saved_data["reduction"] = reduction;
+      ctx->saved_data["beta"] = beta;
+      ctx->saved_data["fused"] = true;
+      return loss;
+    }
+    auto loss = at::smooth_l1_loss(input, target, reduction, beta);
+    ctx->save_for_backward({input, target});
+    ctx->saved_data["reduction"] = reduction;
+    ctx->saved_data["beta"] = beta;
+    ctx->saved_data["fused"] = false;
+    return loss;
+  }
+  static torch::autograd::variable_list backward(torch::autograd::AutogradContext* ctx,
+                                                 torch::autograd::variable_list grads) {
+    auto saved = ctx->get_saved_variables();
+    auto reduction = ctx->saved_data["reduction"].toInt();
+    auto beta = ctx->saved_data["beta"].toDouble();
+    const bool fused = ctx->saved_data["fused"].toBool();
+    // Fast single-kernel backward for the common (non-double-backward) fused
+    // case. Under create_graph the saved_dg path is not differentiable, so fall
+    // through to the structured, differentiable backward using saved input/target.
+    if (fused && !at::GradMode::is_enabled()) {
+      at::AutoDispatchBelowAutograd guard;
+      auto grad_in =
+          at::native::mps::huber_or_sl1_bwd_metal_sg(grads[0], saved[0], reduction, static_cast<float>(beta), 0u);
+      return {grad_in, ctx->needs_input_grad(1) ? grad_in.neg() : at::Tensor(), at::Tensor(), at::Tensor()};
+    }
+    const at::Tensor& input = fused ? saved[1] : saved[0];
+    const at::Tensor& target = fused ? saved[2] : saved[1];
+    auto grad_in = at::smooth_l1_loss_backward(grads[0], input, target, reduction, beta);
+    at::Tensor grad_target;
+    if (ctx->needs_input_grad(1)) {
+      grad_target = at::smooth_l1_loss_backward(grads[0], target, input, reduction, beta);
+    }
+    return {grad_in, grad_target, at::Tensor(), at::Tensor()};
+  }
+};
+
+TORCH_LIBRARY_IMPL(aten, AutogradMPS, m) {
+  m.impl("huber_loss",
+         [](const at::Tensor& input, const at::Tensor& target, int64_t reduction, double delta) -> at::Tensor {
+           TORCH_CHECK(delta > 0, "huber_loss does not support non-positive values for delta.");
+           if (input.requires_grad() || target.requires_grad()) {
+             return HuberLossMPSAutograd::apply(input, target, reduction, delta);
+           }
+           at::AutoDispatchBelowAutograd guard;
+           return at::huber_loss(input, target, reduction, delta);
+         });
+  m.impl("smooth_l1_loss",
+         [](const at::Tensor& input, const at::Tensor& target, int64_t reduction, double beta) -> at::Tensor {
+           TORCH_CHECK(beta >= 0, "smooth_l1_loss does not support negative values for beta.");
+           if (input.requires_grad() || target.requires_grad()) {
+             return SmoothL1LossMPSAutograd::apply(input, target, reduction, beta);
+           }
+           at::AutoDispatchBelowAutograd guard;
+           return at::smooth_l1_loss(input, target, reduction, beta);
+         });
+}
+
+} // anonymous namespace
 
 } // namespace at::native
