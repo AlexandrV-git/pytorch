@@ -1,4 +1,5 @@
 #include <c10/metal/indexing.h>
+#include <c10/metal/reduction_utils.h>
 #include <c10/metal/special_math.h>
 #include <c10/metal/utils.h>
 #include <metal_stdlib>
@@ -15,6 +16,28 @@ struct sub_functor {
   template <typename T>
   inline T operator()(const T a, const T b) {
     return static_cast<T>(a - b);
+  }
+};
+
+// MSE elementwise (input - target)^2 in float32, cast to the output dtype
+// (OPMATH op). Used for reduction=None; mean/sum use the fused LossOps
+// reduction.
+struct mse_functor {
+  template <typename T>
+  inline T operator()(const T a, const T b) {
+    const T d = a - b;
+    return static_cast<T>(d * d);
+  }
+};
+
+// MSE backward: norm * (input - target), narrowed to the gradient dtype to
+// bit-match the CPU kernel; the host then multiplies by grad_output.
+struct mse_backward_functor {
+  template <typename T, typename T2>
+  inline T operator()(const T a, const T b, const T2 alpha) {
+    const T diff =
+        static_cast<T>(static_cast<float>(a) - static_cast<float>(b));
+    return static_cast<T>(static_cast<float>(alpha) * static_cast<float>(diff));
   }
 };
 
@@ -601,6 +624,10 @@ REGISTER_INT2FLOAT_BINARY_OP(hermite_polynomial_he);
 REGISTER_FLOAT_BINARY_OP(add);
 REGISTER_INTEGER_BINARY_OP(add);
 REGISTER_OPMATH_FLOAT_BINARY_OP(mul);
+REGISTER_OPMATH_FLOAT_BINARY_OP(mse);
+REGISTER_BINARY_ALPHA_OP(mse_backward, float, float, float);
+REGISTER_BINARY_ALPHA_OP(mse_backward, half, half, half);
+REGISTER_BINARY_ALPHA_OP(mse_backward, bfloat, bfloat, bfloat);
 REGISTER_INTEGER_BINARY_OP(mul);
 REGISTER_FLOAT_BINARY_OP(sub);
 REGISTER_INTEGER_BINARY_OP(sub);
