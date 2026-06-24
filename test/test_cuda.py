@@ -1949,7 +1949,7 @@ except RuntimeError as e:
             # Flip the flag (ending the stall) only after B has been requested and
             # the fix is already waiting on the stream. Flipping sooner would let A
             # become reusable, so B fits on the first try and the retry never runs.
-            # 0.5s easily covers the ~ms it takes to reach B. 
+            # 0.5s easily covers the ~ms it takes to reach B.
             time.sleep(0.5)
             flag[0] = 1
 

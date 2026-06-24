@@ -364,8 +364,8 @@ void mallocAsync(
       cudaMemPool_t mempool = nullptr;
       if (cudaDeviceGetDefaultMemPool(&mempool, device) == cudaSuccess) {
         // Sync first: cudaMemPoolTrimTo only releases backing whose frees have
-        // completed. A sync failure is a device fault, not a recoverable OOM, so
-        // surface it instead of retrying.
+        // completed. A sync failure is a device fault, not a recoverable OOM,
+        // so surface it instead of retrying.
         cudaError_t sync_err = cudaStreamSynchronize(stream);
         if (sync_err == cudaSuccess) {
           (void)cudaMemPoolTrimTo(mempool, 0);
