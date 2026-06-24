@@ -7487,6 +7487,23 @@ class TestTorch(TestCase):
                     self.assertEqual(generator.get_offset(), reserialized.get_offset())
                 torch.testing.assert_close(generator.get_state(), reserialized.get_state())
 
+    @unittest.skipIf(sys.version_info >= (3, 12), "None is immortal on Python 3.12+")
+    def test_generator_reduce_none_refcount(self):
+        gen = torch.Generator()
+
+        before = sys.getrefcount(None)
+
+        for _ in range(1000):
+            gen.__reduce__()
+
+        after = sys.getrefcount(None)
+
+        self.assertEqual(
+            before,
+            after,
+            f"None refcount changed by {after - before}",
+        )
+
     def _sobol_reference_samples(self, scramble: bool) -> torch.Tensor:
         if not scramble:
             # theoretical values from Joe Kuo 2010
