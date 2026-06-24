@@ -23,29 +23,32 @@ struct norm_abs_functor {
 // `reduction_idx` is the index of a particular batch of input elements that all
 // get reduced to one output element. `reduction_element_idx` is the index of
 // just one input element within its batch.
-static uint32_t get_input_offset(
-    uint32_t reduction_element_idx,
-    uint32_t reduction_idx,
+static ulong get_input_offset(
+    ulong reduction_element_idx,
+    ulong reduction_idx,
     constant NormParams<>& params) {
-  uint32_t input_offset = 0;
+  // 64-bit accumulator: the cross-dimension global element offset can exceed
+  // 2^32 on high-memory Apple Silicon even though each per-dim index/stride
+  // fits in 32 bits. Cast the 32-bit component before each accumulation.
+  ulong input_offset = 0;
 
   for (int32_t dim = params.ndim - 1; dim >= 0; dim--) {
-    auto input_dim_size = params.input_sizes[dim];
-    auto output_dim_size = params.output_sizes[dim];
+    ulong input_dim_size = params.input_sizes[dim];
+    ulong output_dim_size = params.output_sizes[dim];
 
     // If the the input and output have the same size for this dim, then this
     // dim is not being reduced, so we index by `reduction_idx`
     if (input_dim_size == output_dim_size) {
-      auto index_in_dim = reduction_idx % input_dim_size;
+      ulong index_in_dim = reduction_idx % input_dim_size;
       reduction_idx /= input_dim_size;
-      input_offset += index_in_dim * params.input_strides[dim];
+      input_offset += index_in_dim * static_cast<ulong>(params.input_strides[dim]);
 
       // Otherwise, this dim is being reduced, so we index by
       // `reduction_element_idx`
     } else {
-      auto index_in_dim = reduction_element_idx % input_dim_size;
+      ulong index_in_dim = reduction_element_idx % input_dim_size;
       reduction_element_idx /= input_dim_size;
-      input_offset += index_in_dim * params.input_strides[dim];
+      input_offset += index_in_dim * static_cast<ulong>(params.input_strides[dim]);
     }
   }
   return input_offset;
@@ -79,8 +82,8 @@ kernel void norm(
   // First, all the input elements assigned to the threadgroup are divided
   // between all the threads in the threadgroup, and each thread reduces those
   // elements down to one partial `output_val`.
-  for (uint32_t reduction_element_idx = tid;
-       reduction_element_idx < params.reduction_size;
+  for (ulong reduction_element_idx = tid;
+       reduction_element_idx < static_cast<ulong>(params.reduction_size);
        reduction_element_idx += tptg) {
     auto input_elem =
         input[get_input_offset(reduction_element_idx, tgid, params)];
@@ -142,16 +145,16 @@ kernel void norm(
 
   // Finally, one thread in the threadgroup writes the final output
   if (tid == 0) {
-    uint32_t output_offset = 0;
-    uint32_t reduction_idx = tgid;
+    ulong output_offset = 0;
+    ulong reduction_idx = tgid;
 
     for (int32_t dim = params.ndim - 1; dim >= 0; dim--) {
-      auto output_dim_size = params.output_sizes[dim];
+      ulong output_dim_size = params.output_sizes[dim];
 
       if (output_dim_size > 1) {
-        auto index_in_dim = reduction_idx % output_dim_size;
+        ulong index_in_dim = reduction_idx % output_dim_size;
         reduction_idx /= output_dim_size;
-        output_offset += index_in_dim * params.output_strides[dim];
+        output_offset += index_in_dim * static_cast<ulong>(params.output_strides[dim]);
       }
     }
 
@@ -309,8 +312,8 @@ kernel void sum_reduction(
   // Compute input_base (once per TG) and detect reduction pattern.
   // For single reduced dim: input_base + k * reduction_stride gives
   // the k-th reduction element — no per-element dim loop needed.
-  uint32_t input_base = 0;
-  uint32_t reduction_stride = 1;
+  ulong input_base = 0;
+  ulong reduction_stride = 1;
   uint32_t num_reduced_dims = 0;
   {
     uint32_t out_idx = tgid;
@@ -321,7 +324,7 @@ kernel void sum_reduction(
       } else {
         auto idx = out_idx % params.output_sizes[dim];
         out_idx /= params.output_sizes[dim];
-        input_base += idx * params.input_strides[dim];
+        input_base += static_cast<ulong>(idx) * params.input_strides[dim];
       }
     }
   }
@@ -333,9 +336,9 @@ kernel void sum_reduction(
     acc[j] = 0;
   }
 
-  const uint32_t rsize = params.reduction_size;
+  const ulong rsize = params.reduction_size;
   const uint32_t stride = tptg * NCHAINS;
-  uint32_t base = tid * NCHAINS;
+  ulong base = tid * NCHAINS;
 
   if (num_reduced_dims <= 1) {
     // Fast path: direct indexing with base + k * reduction_stride
@@ -345,7 +348,7 @@ kernel void sum_reduction(
             load_val<MODE>(input[input_base + (base + j) * reduction_stride]);
       }
     }
-    for (uint32_t idx = base; idx < rsize; idx++) {
+    for (ulong idx = base; idx < rsize; idx++) {
       acc[idx % NCHAINS] +=
           load_val<MODE>(input[input_base + idx * reduction_stride]);
     }
@@ -357,7 +360,7 @@ kernel void sum_reduction(
             load_val<MODE>(input[get_input_offset(base + j, tgid, params)]);
       }
     }
-    for (uint32_t idx = base; idx < rsize; idx++) {
+    for (ulong idx = base; idx < rsize; idx++) {
       acc[idx % NCHAINS] +=
           load_val<MODE>(input[get_input_offset(idx, tgid, params)]);
     }
@@ -391,15 +394,15 @@ kernel void sum_reduction(
   }
 
   if (tid == 0) {
-    uint32_t output_offset = 0;
-    uint32_t reduction_idx = tgid;
+    ulong output_offset = 0;
+    ulong reduction_idx = tgid;
 
     for (int32_t dim = params.ndim - 1; dim >= 0; dim--) {
-      auto output_dim_size = params.output_sizes[dim];
+      ulong output_dim_size = params.output_sizes[dim];
       if (output_dim_size > 1) {
-        auto index_in_dim = reduction_idx % output_dim_size;
+        ulong index_in_dim = reduction_idx % output_dim_size;
         reduction_idx /= output_dim_size;
-        output_offset += index_in_dim * params.output_strides[dim];
+        output_offset += index_in_dim * static_cast<ulong>(params.output_strides[dim]);
       }
     }
     // params.p > 0 means "divide the accumulator by p before casting"
@@ -426,11 +429,11 @@ kernel void sum_reduction_strided_pass1(
     uint tgid [[threadgroup_position_in_grid]]) {
   using TA = ::metal::conditional_t<MODE == LOAD_NONZERO, uint, opmath_t<TO>>;
 
-  const uint32_t E = params.reduction_size;
-  const uint32_t base_flat = tgid * E;
+  const ulong E = params.reduction_size;
+  const ulong base_flat = static_cast<ulong>(tgid) * E;
 
   TA acc = 0;
-  for (uint32_t k = tid; k < E; k += tptg) {
+  for (ulong k = tid; k < E; k += tptg) {
     acc += load_val<MODE>(input[get_input_offset(base_flat + k, 0u, params)]);
   }
 
@@ -822,8 +825,8 @@ kernel void value_reduction(
     uint tid [[thread_position_in_threadgroup]],
     uint tptg [[threads_per_threadgroup]],
     uint tgid [[threadgroup_position_in_grid]]) {
-  uint32_t input_base = 0;
-  uint32_t reduction_stride = 1;
+  ulong input_base = 0;
+  ulong reduction_stride = 1;
   uint32_t num_reduced_dims = 0;
   {
     uint32_t out_idx = tgid;
@@ -834,7 +837,7 @@ kernel void value_reduction(
       } else {
         auto idx = out_idx % params.output_sizes[dim];
         out_idx /= params.output_sizes[dim];
-        input_base += idx * params.input_strides[dim];
+        input_base += static_cast<ulong>(idx) * params.input_strides[dim];
       }
     }
   }
@@ -847,9 +850,9 @@ kernel void value_reduction(
     acc[j] = identity_val;
   }
 
-  const uint32_t rsize = params.reduction_size;
+  const ulong rsize = params.reduction_size;
   const uint32_t stride = tptg * NCHAINS;
-  uint32_t base = tid * NCHAINS;
+  ulong base = tid * NCHAINS;
 
   if (num_reduced_dims <= 1) {
     for (; base + NCHAINS <= rsize; base += stride) {
@@ -860,7 +863,7 @@ kernel void value_reduction(
                 input[input_base + (base + j) * reduction_stride]));
       }
     }
-    for (uint32_t idx = base; idx < rsize; idx++) {
+    for (ulong idx = base; idx < rsize; idx++) {
       acc[idx % NCHAINS] = Op::combine(
           acc[idx % NCHAINS],
           Load::template load<TA>(input[input_base + idx * reduction_stride]));
@@ -874,7 +877,7 @@ kernel void value_reduction(
                 input[get_input_offset(base + j, tgid, params)]));
       }
     }
-    for (uint32_t idx = base; idx < rsize; idx++) {
+    for (ulong idx = base; idx < rsize; idx++) {
       acc[idx % NCHAINS] = Op::combine(
           acc[idx % NCHAINS],
           Load::template load<TA>(input[get_input_offset(idx, tgid, params)]));
@@ -890,14 +893,14 @@ kernel void value_reduction(
   output_val = Op::threadgroup_reduce(shared_outputs, output_val, tid, tptg);
 
   if (tid == 0) {
-    uint32_t output_offset = 0;
-    uint32_t reduction_idx = tgid;
+    ulong output_offset = 0;
+    ulong reduction_idx = tgid;
     for (int32_t dim = params.ndim - 1; dim >= 0; dim--) {
-      auto output_dim_size = params.output_sizes[dim];
+      ulong output_dim_size = params.output_sizes[dim];
       if (output_dim_size > 1) {
-        auto index_in_dim = reduction_idx % output_dim_size;
+        ulong index_in_dim = reduction_idx % output_dim_size;
         reduction_idx /= output_dim_size;
-        output_offset += index_in_dim * params.output_strides[dim];
+        output_offset += index_in_dim * static_cast<ulong>(params.output_strides[dim]);
       }
     }
     output[output_offset] = output_val;
@@ -1188,8 +1191,8 @@ kernel void arg_reduction(
   using Op = OpFn<TA>;
 
   // Compute input_base and detect reduction pattern (mirrors value_reduction).
-  uint32_t input_base = 0;
-  uint32_t reduction_stride = 1;
+  ulong input_base = 0;
+  ulong reduction_stride = 1;
   uint32_t num_reduced_dims = 0;
   {
     uint32_t out_idx = tgid;
@@ -1200,19 +1203,24 @@ kernel void arg_reduction(
       } else {
         auto idx = out_idx % params.output_sizes[dim];
         out_idx /= params.output_sizes[dim];
-        input_base += idx * params.input_strides[dim];
+        input_base += static_cast<ulong>(idx) * params.input_strides[dim];
       }
     }
   }
 
   TA best_val = Op::identity();
+  // best_idx tracks the argmax position within the reduced dim. It (and the
+  // simd_arg_reduce index pipeline) stays 32-bit: argmax over >2^32 elements
+  // along one dim is an inherent limitation of this kernel and would need a
+  // 64-bit index refactor of simd_arg_reduce. The memory offset below is still
+  // computed in 64 bits so the load address cannot wrap.
   uint32_t best_idx = 0;
-  const uint32_t rsize = params.reduction_size;
+  const uint32_t rsize = static_cast<uint32_t>(params.reduction_size);
 
   if (num_reduced_dims <= 1) {
     for (uint32_t idx = tid; idx < rsize; idx += tptg) {
-      const TA val =
-          static_cast<TA>(input[input_base + idx * reduction_stride]);
+      const TA val = static_cast<TA>(
+          input[input_base + static_cast<ulong>(idx) * reduction_stride]);
       if (Op::replace(val, best_val)) {
         best_val = val;
         best_idx = idx;
@@ -1261,14 +1269,14 @@ kernel void arg_reduction(
   }
 
   if (tid == 0) {
-    uint32_t output_offset = 0;
-    uint32_t reduction_idx = tgid;
+    ulong output_offset = 0;
+    ulong reduction_idx = tgid;
     for (int32_t dim = params.ndim - 1; dim >= 0; dim--) {
-      const auto output_dim_size = params.output_sizes[dim];
+      const ulong output_dim_size = params.output_sizes[dim];
       if (output_dim_size > 1) {
-        const auto index_in_dim = reduction_idx % output_dim_size;
+        const ulong index_in_dim = reduction_idx % output_dim_size;
         reduction_idx /= output_dim_size;
-        output_offset += index_in_dim * params.output_strides[dim];
+        output_offset += index_in_dim * static_cast<ulong>(params.output_strides[dim]);
       }
     }
     output[output_offset] = static_cast<long>(result_idx);
@@ -1424,3 +1432,716 @@ REGISTER_ARG_REDUCTIONS_FOR_TYPE(int);
 REGISTER_ARG_REDUCTIONS_FOR_TYPE(short);
 REGISTER_ARG_REDUCTIONS_FOR_TYPE(char);
 REGISTER_ARG_REDUCTIONS_FOR_TYPE(uchar);
+
+// ===== welford kernels (this PR, on top of malfet sum/value migration) =====
+// ============================================================================
+// Welford reduction kernels (var / std / var_mean / std_mean)
+// ============================================================================
+
+inline float3 simd_welford_combine(float3 stats) {
+  for (ushort i = simdgroup_size / 2; i > 0; i /= 2) {
+    float3 other;
+    other.x = ::metal::simd_shuffle_and_fill_down(stats.x, 0.0f, i);
+    other.y = ::metal::simd_shuffle_and_fill_down(stats.y, 0.0f, i);
+    other.z = ::metal::simd_shuffle_and_fill_down(stats.z, 0.0f, i);
+    stats = welford_combine(stats, other);
+  }
+  return stats;
+}
+
+struct WelfordConfig {
+  // Host-computed max(reduction_count - correction, 0). Computed on the host in
+  // int64/double so it stays exact: a float element count loses integer
+  // precision above 2^24, which corrupted this divisor when correction was
+  // close to N for large reductions (var returned inf instead of a finite
+  // value).
+  float denom;
+  float compute_std;
+  float write_mean;
+};
+
+template <typename TI, typename TO>
+kernel void welford_reduction(
+    constant TI* input [[buffer(0)]],
+    device TO* output [[buffer(1)]],
+    device TO* output_mean [[buffer(2)]],
+    constant NormParams<>& params [[buffer(3)]],
+    constant WelfordConfig& config [[buffer(4)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tptg [[threads_per_threadgroup]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint simd_lane_id [[thread_index_in_simdgroup]],
+    uint simdgroup_id [[simdgroup_index_in_threadgroup]],
+    uint simdgroup_size_val [[threads_per_simdgroup]]) {
+  // 64-bit accumulated global offset (idx*stride across dims can exceed 2^32).
+  ulong input_base = 0;
+  ulong reduction_stride = 1;
+  uint32_t num_reduced_dims = 0;
+  {
+    uint32_t out_idx = tgid;
+    for (int32_t dim = params.ndim - 1; dim >= 0; dim--) {
+      if (params.input_sizes[dim] != params.output_sizes[dim]) {
+        num_reduced_dims++;
+        reduction_stride = params.input_strides[dim];
+      } else {
+        auto idx = out_idx % params.output_sizes[dim];
+        out_idx /= params.output_sizes[dim];
+        input_base += static_cast<ulong>(idx) * params.input_strides[dim];
+      }
+    }
+  }
+
+  float w_mean = 0, w_m2 = 0, w_count = 0;
+  const ulong rsize = params.reduction_size;
+
+  if (num_reduced_dims <= 1) {
+    for (ulong k = tid; k < rsize; k += tptg) {
+      float val = static_cast<float>(input[input_base + k * reduction_stride]);
+      w_count += 1;
+      float delta = val - w_mean;
+      w_mean += delta / w_count;
+      w_m2 += delta * (val - w_mean);
+    }
+  } else {
+    for (ulong k = tid; k < rsize; k += tptg) {
+      float val = static_cast<float>(input[get_input_offset(k, tgid, params)]);
+      w_count += 1;
+      float delta = val - w_mean;
+      w_mean += delta / w_count;
+      w_m2 += delta * (val - w_mean);
+    }
+  }
+
+  float3 stats = simd_welford_combine(float3(w_mean, w_m2, w_count));
+
+  threadgroup float3 shared_stats[MAX_THREADGROUP_SIZE / 32];
+  uint num_simdgroups = ceil_div(tptg, simdgroup_size_val);
+
+  if (num_simdgroups > 1) {
+    if (simd_lane_id == 0) {
+      shared_stats[simdgroup_id] = stats;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < num_simdgroups) {
+      stats = shared_stats[tid];
+    } else {
+      stats = float3(0, 0, 0);
+    }
+    stats = simd_welford_combine(stats);
+  }
+
+  if (tid == 0) {
+    // Clamp M2 to >= 0 before sqrt: cancellation can round it slightly negative
+    // for a near-constant input, which would yield NaN std.
+    float m2 = ::metal::isnan(stats.y) ? stats.y : max(stats.y, 0.0f);
+    float denom = config.denom;
+    float var = (denom > 0)
+        ? m2 / denom
+        : (m2 > 0 ? INFINITY : NAN); // denom==0 (correction>=N): match CPU
+                                     // IEEE (inf), not Metal fast-math nan
+
+    // 64-bit accumulated global output offset.
+    ulong output_offset = 0;
+    uint32_t reduction_idx = tgid;
+    for (int32_t dim = params.ndim - 1; dim >= 0; dim--) {
+      auto output_dim_size = params.output_sizes[dim];
+      if (output_dim_size > 1) {
+        auto index_in_dim = reduction_idx % output_dim_size;
+        reduction_idx /= output_dim_size;
+        output_offset += static_cast<ulong>(index_in_dim) * params.output_strides[dim];
+      }
+    }
+
+    output[output_offset] =
+        static_cast<TO>(config.compute_std > 0 ? ::precise::sqrt(var) : var);
+    if (config.write_mean > 0) {
+      output_mean[output_offset] = static_cast<TO>(stats.x);
+    }
+  }
+}
+
+template <typename TI, typename TO, uint TG_X = 32, uint TG_Y = 32>
+kernel void welford_reduction_outer(
+    constant TI* input [[buffer(0)]],
+    device TO* output [[buffer(1)]],
+    device TO* output_mean [[buffer(2)]],
+    constant uint3& sizes [[buffer(3)]],
+    constant WelfordConfig& config [[buffer(4)]],
+    uint2 tid_tg [[thread_position_in_threadgroup]],
+    uint2 tg_pos [[threadgroup_position_in_grid]]) {
+  const uint M = sizes.x;
+  const uint N = sizes.y;
+  const uint out_stride = sizes.z;
+
+  uint col = tg_pos.x * TG_X + tid_tg.x;
+  if (col >= N)
+    return;
+
+  uint rows_per_y = ceil_div(M, TG_Y);
+  uint row_start = tid_tg.y * rows_per_y;
+  uint row_end = min(row_start + rows_per_y, M);
+
+  float w_mean = 0, w_m2 = 0, w_count = 0;
+  for (uint row = row_start; row < row_end; row++) {
+    float val = static_cast<float>(input[static_cast<ulong>(row) * N + col]);
+    w_count += 1;
+    float delta = val - w_mean;
+    w_mean += delta / w_count;
+    w_m2 += delta * (val - w_mean);
+  }
+
+  threadgroup float3 shmem[TG_Y][TG_X];
+  shmem[tid_tg.y][tid_tg.x] = float3(w_mean, w_m2, w_count);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint s = TG_Y / 2; s > 0; s >>= 1) {
+    if (tid_tg.y < s)
+      shmem[tid_tg.y][tid_tg.x] = welford_combine(
+          shmem[tid_tg.y][tid_tg.x], shmem[tid_tg.y + s][tid_tg.x]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (tid_tg.y == 0) {
+    float3 stats = shmem[0][tid_tg.x];
+    // Clamp M2 to >= 0 before sqrt (cancellation guard, see pass2).
+    float m2 = ::metal::isnan(stats.y) ? stats.y : max(stats.y, 0.0f);
+    float denom = config.denom;
+    float var = (denom > 0)
+        ? m2 / denom
+        : (m2 > 0 ? INFINITY : NAN); // denom==0 (correction>=N): match CPU
+                                     // IEEE (inf), not Metal fast-math nan
+    output[static_cast<ulong>(col) * out_stride] =
+        static_cast<TO>(config.compute_std > 0 ? ::precise::sqrt(var) : var);
+    if (config.write_mean > 0) {
+      output_mean[static_cast<ulong>(col) * out_stride] = static_cast<TO>(stats.x);
+    }
+  }
+}
+
+template <typename TI, typename TO>
+kernel void welford_reduction_inner(
+    constant TI* input [[buffer(0)]],
+    device TO* output [[buffer(1)]],
+    device TO* output_mean [[buffer(2)]],
+    constant uint2& sizes [[buffer(3)]],
+    constant WelfordConfig& config [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tptg [[threads_per_threadgroup]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint simd_lane_id [[thread_index_in_simdgroup]],
+    uint simdgroup_id [[simdgroup_index_in_threadgroup]]) {
+  const uint M = sizes.x;
+  const uint N = sizes.y;
+  const uint num_simd_groups = tptg / 32;
+
+  // One SIMD group (32 lanes) reduces one row; num_simd_groups rows share a TG.
+  // This keeps every lane busy on small rows and bounds the threadgroup count
+  // (M/num_simd_groups) instead of launching one whole TG per row, which idles
+  // most threads and over-subscribes the GPU for many short rows.
+  uint row = tgid * num_simd_groups + simdgroup_id;
+  if (row >= M)
+    return;
+
+  constant TI* row_ptr = input + static_cast<ulong>(row) * N;
+
+  constexpr uint NCHAINS = 4;
+  float w_mean[NCHAINS] = {0}, w_m2[NCHAINS] = {0}, w_count[NCHAINS] = {0};
+  // Each lane reads NCHAINS consecutive elements, blocks strided by 32*NCHAINS
+  // (coalesced across the SIMD group), matching sum_reduction_inner.
+  const uint stride = 32 * NCHAINS;
+  const uint aligned_N = (N / stride) * stride;
+  uint base = simd_lane_id * NCHAINS;
+  for (; base < aligned_N; base += stride) {
+    for (uint c = 0; c < NCHAINS; c++) {
+      float val = static_cast<float>(row_ptr[base + c]);
+      w_count[c] += 1;
+      float delta = val - w_mean[c];
+      w_mean[c] += delta / w_count[c];
+      w_m2[c] += delta * (val - w_mean[c]);
+    }
+  }
+  // Tail: leftover elements after the last full block, one per lane.
+  for (uint i = aligned_N + simd_lane_id; i < N; i += 32) {
+    float val = static_cast<float>(row_ptr[i]);
+    w_count[0] += 1;
+    float delta = val - w_mean[0];
+    w_mean[0] += delta / w_count[0];
+    w_m2[0] += delta * (val - w_mean[0]);
+  }
+  // Merge chains
+  float3 merged = float3(w_mean[0], w_m2[0], w_count[0]);
+  for (uint c = 1; c < NCHAINS; c++) {
+    merged = welford_combine(merged, float3(w_mean[c], w_m2[c], w_count[c]));
+  }
+  // Reduce across the 32 lanes of this SIMD group (no shared memory needed).
+  float3 stats = simd_welford_combine(merged);
+
+  if (simd_lane_id == 0) {
+    // Clamp M2 to >= 0 before sqrt (cancellation guard, see pass2).
+    float m2 = ::metal::isnan(stats.y) ? stats.y : max(stats.y, 0.0f);
+    float denom = config.denom;
+    float var = (denom > 0)
+        ? m2 / denom
+        : (m2 > 0 ? INFINITY : NAN); // denom==0 (correction>=N): match CPU
+                                     // IEEE (inf), not Metal fast-math nan
+    output[row] =
+        static_cast<TO>(config.compute_std > 0 ? ::precise::sqrt(var) : var);
+    if (config.write_mean > 0) {
+      output_mean[row] = static_cast<TO>(stats.x);
+    }
+  }
+}
+
+// ============================================================================
+// Welford 2-pass for all-reduce: pass1 writes per-TG (mean, M2, count)
+// triplet; pass2 combines triplets and produces final var/std/mean.
+// Used when output.numel() == 1 and N is large enough to benefit from
+// multiple threadgroups working in parallel.
+// ============================================================================
+
+template <typename TI>
+kernel void welford_reduction_pass1(
+    constant TI* input [[buffer(0)]],
+    device float3* partials [[buffer(1)]],
+    constant ulong2& sizes [[buffer(2)]], // .x = elems_per_group, .y = total N
+    uint tid [[thread_position_in_threadgroup]],
+    uint tptg [[threads_per_threadgroup]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint simd_lane_id [[thread_index_in_simdgroup]],
+    uint simdgroup_id [[simdgroup_index_in_threadgroup]]) {
+  // 64-bit element indexing: input.numel() can exceed 2^32 on high-memory
+  // Apple Silicon, so the group base offset and element index must be ulong.
+  // A 32-bit total_N/index would wrap and silently reduce only a prefix.
+  const ulong elems_per_group = sizes.x;
+  const ulong total_N = sizes.y;
+  const ulong group_start = static_cast<ulong>(tgid) * elems_per_group;
+  const ulong group_end = min(group_start + elems_per_group, total_N);
+
+  // Accumulate this thread's local sum / sum-of-squares (cheap FMAs, no
+  // per-element division), shifted by a data value so the sum-of-squares stays
+  // numerically safe regardless of the true mean. Convert to a Welford triplet
+  // with a single division; the cross-thread combine below uses the stable
+  // Welford merge. This avoids ~N per-element divisions in the hot loop, which
+  // is what made the Welford all-reduce slower than the plain sum all-reduce.
+  float shift = (group_start + tid < group_end)
+      ? static_cast<float>(input[group_start + tid])
+      : 0.0f;
+  float w_sum = 0, w_sumsq = 0, w_count = 0;
+  for (ulong k = group_start + tid; k < group_end; k += tptg) {
+    float d = static_cast<float>(input[k]) - shift;
+    w_sum += d;
+    w_sumsq += d * d;
+    w_count += 1;
+  }
+  float w_mean = 0, w_m2 = 0;
+  if (w_count > 0) {
+    float meand = w_sum / w_count;
+    w_mean = shift + meand;
+    w_m2 = w_sumsq - w_sum * meand; // sum((x - mean)^2)
+  }
+
+  float3 stats = simd_welford_combine(float3(w_mean, w_m2, w_count));
+
+  threadgroup float3 shared_stats[MAX_THREADGROUP_SIZE / 32];
+  uint num_simdgroups = ceil_div(tptg, 32u);
+  if (num_simdgroups > 1) {
+    if (simd_lane_id == 0) {
+      shared_stats[simdgroup_id] = stats;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < num_simdgroups) {
+      stats = shared_stats[tid];
+    } else {
+      stats = float3(0, 0, 0);
+    }
+    stats = simd_welford_combine(stats);
+  }
+
+  if (tid == 0) {
+    partials[tgid] = stats;
+  }
+}
+
+// Pass2: reduce N partial triplets to one final triplet, then write
+// var (or std) and optionally mean. Runs as a single threadgroup.
+template <typename TO>
+kernel void welford_reduction_pass2(
+    device const float3* partials [[buffer(0)]],
+    device TO* output [[buffer(1)]],
+    device TO* output_mean [[buffer(2)]],
+    constant uint& num_partials [[buffer(3)]],
+    constant WelfordConfig& config [[buffer(4)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tptg [[threads_per_threadgroup]],
+    uint simd_lane_id [[thread_index_in_simdgroup]],
+    uint simdgroup_id [[simdgroup_index_in_threadgroup]]) {
+  float3 acc = float3(0, 0, 0);
+  for (uint32_t i = tid; i < num_partials; i += tptg) {
+    acc = welford_combine(acc, partials[i]);
+  }
+  float3 stats = simd_welford_combine(acc);
+  threadgroup float3 shared_stats[MAX_THREADGROUP_SIZE / 32];
+  uint num_simdgroups = ceil_div(tptg, 32u);
+  if (num_simdgroups > 1) {
+    if (simd_lane_id == 0) {
+      shared_stats[simdgroup_id] = stats;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < num_simdgroups) {
+      stats = shared_stats[tid];
+    } else {
+      stats = float3(0, 0, 0);
+    }
+    stats = simd_welford_combine(stats);
+  }
+  if (tid == 0) {
+    // Clamp M2 to >= 0: under catastrophic cancellation in the Welford combine
+    // a near-constant input can round w_m2 slightly negative, which would make
+    // precise::sqrt return NaN for std.
+    float m2 = ::metal::isnan(stats.y) ? stats.y : max(stats.y, 0.0f);
+    float denom = config.denom;
+    float var = (denom > 0)
+        ? m2 / denom
+        : (m2 > 0 ? INFINITY : NAN); // denom==0 (correction>=N): match CPU
+                                     // IEEE (inf), not Metal fast-math nan
+    output[0] =
+        static_cast<TO>(config.compute_std > 0 ? ::precise::sqrt(var) : var);
+    if (config.write_mean > 0) {
+      output_mean[0] = static_cast<TO>(stats.x);
+    }
+  }
+}
+
+// Wide inner-dim welford: one whole threadgroup (up to 1024 threads) reduces
+// one row, via per-thread streaming Welford + shared-memory tree. Used when N
+// is large / M is small (few but huge rows), where the simd-per-row variant
+// would leave only 32 threads on a giant row (slow AND loses precision from a
+// deep per-lane streaming accumulation). Matches the original reduction order.
+template <typename TI, typename TO>
+kernel void welford_reduction_inner_wide(
+    constant TI* input [[buffer(0)]],
+    device TO* output [[buffer(1)]],
+    device TO* output_mean [[buffer(2)]],
+    constant uint2& sizes [[buffer(3)]],
+    constant WelfordConfig& config [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tptg [[threads_per_threadgroup]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint simd_lane_id [[thread_index_in_simdgroup]],
+    uint simdgroup_id [[simdgroup_index_in_threadgroup]]) {
+  const uint M = sizes.x;
+  const uint N = sizes.y;
+  const uint num_simd_groups = tptg / 32;
+  uint row = tgid;
+  if (row >= M)
+    return;
+  constant TI* row_ptr = input + static_cast<ulong>(row) * N;
+  constexpr uint NCHAINS = 4;
+  float w_mean[NCHAINS] = {0}, w_m2[NCHAINS] = {0}, w_count[NCHAINS] = {0};
+  uint stride = tptg * NCHAINS;
+  uint base = tid;
+  // Vectorize only over full stride-aligned blocks; the scalar tail below
+  // handles [aligned_N, N). Gating on `i + (NCHAINS-1)*tptg < N` instead would
+  // let the last vectorized block overlap the tail start and double-count it.
+  uint aligned_N = (N / stride) * stride;
+  for (uint i = base; i < aligned_N; i += stride) {
+    for (uint c = 0; c < NCHAINS; c++) {
+      float val = static_cast<float>(row_ptr[i + c * tptg]);
+      w_count[c] += 1;
+      float delta = val - w_mean[c];
+      w_mean[c] += delta / w_count[c];
+      w_m2[c] += delta * (val - w_mean[c]);
+    }
+  }
+  for (uint i = base + aligned_N; i < N; i += tptg) {
+    float val = static_cast<float>(row_ptr[i]);
+    w_count[0] += 1;
+    float delta = val - w_mean[0];
+    w_mean[0] += delta / w_count[0];
+    w_m2[0] += delta * (val - w_mean[0]);
+  }
+  float3 merged = float3(w_mean[0], w_m2[0], w_count[0]);
+  for (uint c = 1; c < NCHAINS; c++) {
+    merged = welford_combine(merged, float3(w_mean[c], w_m2[c], w_count[c]));
+  }
+  float3 stats = simd_welford_combine(merged);
+  threadgroup float3 shared_stats[32];
+  if (simd_lane_id == 0) {
+    shared_stats[simdgroup_id] = stats;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (simdgroup_id == 0) {
+    stats = (simd_lane_id < num_simd_groups) ? shared_stats[simd_lane_id]
+                                             : float3(0, 0, 0);
+    stats = simd_welford_combine(stats);
+    if (simd_lane_id == 0) {
+      // Clamp M2 to >= 0 before sqrt (cancellation guard, see pass2).
+      float m2 = ::metal::isnan(stats.y) ? stats.y : max(stats.y, 0.0f);
+      float denom = config.denom;
+      float var = (denom > 0) ? m2 / denom : (m2 > 0 ? INFINITY : NAN);
+      output[row] =
+          static_cast<TO>(config.compute_std > 0 ? ::precise::sqrt(var) : var);
+      if (config.write_mean > 0) {
+        output_mean[row] = static_cast<TO>(stats.x);
+      }
+    }
+  }
+}
+
+#define REGISTER_WELFORD_INNER_WIDE(TI, TO)                 \
+  template [[host_name("welford_inner_wide_" #TI "_" #TO)]] \
+  kernel void welford_reduction_inner_wide<TI, TO>(         \
+      constant TI * input [[buffer(0)]],                    \
+      device TO * output [[buffer(1)]],                     \
+      device TO * output_mean [[buffer(2)]],                \
+      constant uint2 & sizes [[buffer(3)]],                 \
+      constant WelfordConfig & config [[buffer(4)]],        \
+      uint tid [[thread_index_in_threadgroup]],             \
+      uint tptg [[threads_per_threadgroup]],                \
+      uint tgid [[threadgroup_position_in_grid]],           \
+      uint simd_lane_id [[thread_index_in_simdgroup]],      \
+      uint simdgroup_id [[simdgroup_index_in_threadgroup]]);
+REGISTER_WELFORD_INNER_WIDE(float, float);
+REGISTER_WELFORD_INNER_WIDE(half, half);
+REGISTER_WELFORD_INNER_WIDE(half, float);
+REGISTER_WELFORD_INNER_WIDE(bfloat, bfloat);
+REGISTER_WELFORD_INNER_WIDE(bfloat, float);
+
+#define REGISTER_WELFORD(TI, TO)                            \
+  template [[host_name("welford_" #TI "_" #TO)]]            \
+  kernel void welford_reduction<TI, TO>(                    \
+      constant TI * input [[buffer(0)]],                    \
+      device TO * output [[buffer(1)]],                     \
+      device TO * output_mean [[buffer(2)]],                \
+      constant NormParams<> & params [[buffer(3)]],         \
+      constant WelfordConfig & config [[buffer(4)]],        \
+      uint tid [[thread_position_in_threadgroup]],          \
+      uint tptg [[threads_per_threadgroup]],                \
+      uint tgid [[threadgroup_position_in_grid]],           \
+      uint simd_lane_id [[thread_index_in_simdgroup]],      \
+      uint simdgroup_id [[simdgroup_index_in_threadgroup]], \
+      uint simdgroup_size_val [[threads_per_simdgroup]]);
+
+#define REGISTER_WELFORD_OUTER(TI, TO)                 \
+  template [[host_name("welford_outer_" #TI "_" #TO)]] \
+  kernel void welford_reduction_outer<TI, TO, 32, 32>( \
+      constant TI * input [[buffer(0)]],               \
+      device TO * output [[buffer(1)]],                \
+      device TO * output_mean [[buffer(2)]],           \
+      constant uint3 & sizes [[buffer(3)]],            \
+      constant WelfordConfig & config [[buffer(4)]],   \
+      uint2 tid_tg [[thread_position_in_threadgroup]], \
+      uint2 tg_pos [[threadgroup_position_in_grid]]);
+
+// Thin inner-dim welford: ONE thread reduces a full row, serially over N. For
+// small N the simd-per-row variant leaves 32-N of its 32 lanes idle and pays
+// simd-reduction overhead for under one element of work per lane; a plain
+// thread-per-row loop has no idle lanes and no cross-lane reduction. Dispatched
+// for small N with M large enough that one thread per row fills the GPU.
+template <typename TI, typename TO>
+kernel void welford_reduction_inner_thin(
+    constant TI* input [[buffer(0)]],
+    device TO* output [[buffer(1)]],
+    device TO* output_mean [[buffer(2)]],
+    constant uint2& sizes [[buffer(3)]],
+    constant WelfordConfig& config [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]) {
+  const uint M = sizes.x;
+  const uint N = sizes.y;
+  if (gid >= M)
+    return;
+  constant TI* row_ptr = input + static_cast<ulong>(gid) * N;
+  float mean = 0, m2 = 0, count = 0;
+  for (uint i = 0; i < N; i++) {
+    float val = static_cast<float>(row_ptr[i]);
+    count += 1;
+    float delta = val - mean;
+    mean += delta / count;
+    m2 += delta * (val - mean);
+  }
+  float m2c = ::metal::isnan(m2) ? m2 : max(m2, 0.0f);
+  float denom = config.denom;
+  float var = (denom > 0) ? m2c / denom : (m2c > 0 ? INFINITY : NAN);
+  output[gid] =
+      static_cast<TO>(config.compute_std > 0 ? ::precise::sqrt(var) : var);
+  if (config.write_mean > 0)
+    output_mean[gid] = static_cast<TO>(mean);
+}
+
+#define REGISTER_WELFORD_INNER(TI, TO)                 \
+  template [[host_name("welford_inner_" #TI "_" #TO)]] \
+  kernel void welford_reduction_inner<TI, TO>(         \
+      constant TI * input [[buffer(0)]],               \
+      device TO * output [[buffer(1)]],                \
+      device TO * output_mean [[buffer(2)]],           \
+      constant uint2 & sizes [[buffer(3)]],            \
+      constant WelfordConfig & config [[buffer(4)]],   \
+      uint tid [[thread_index_in_threadgroup]],        \
+      uint tptg [[threads_per_threadgroup]],           \
+      uint tgid [[threadgroup_position_in_grid]],      \
+      uint simd_lane_id [[thread_index_in_simdgroup]], \
+      uint simdgroup_id [[simdgroup_index_in_threadgroup]]);
+
+REGISTER_WELFORD(float, float);
+REGISTER_WELFORD(half, half);
+REGISTER_WELFORD(half, float);
+REGISTER_WELFORD(bfloat, bfloat);
+REGISTER_WELFORD(bfloat, float);
+
+REGISTER_WELFORD_OUTER(float, float);
+
+// 2-pass welford registrations (pass1 templated on TI; pass2 templated on TO).
+#define REGISTER_WELFORD_PASS1(TI)                     \
+  template [[host_name("welford_pass1_" #TI)]]         \
+  kernel void welford_reduction_pass1<TI>(             \
+      constant TI * input [[buffer(0)]],               \
+      device float3 * partials [[buffer(1)]],          \
+      constant ulong2 & sizes [[buffer(2)]],           \
+      uint tid [[thread_position_in_threadgroup]],     \
+      uint tptg [[threads_per_threadgroup]],           \
+      uint tgid [[threadgroup_position_in_grid]],      \
+      uint simd_lane_id [[thread_index_in_simdgroup]], \
+      uint simdgroup_id [[simdgroup_index_in_threadgroup]]);
+
+#define REGISTER_WELFORD_PASS2(TO)                     \
+  template [[host_name("welford_pass2_" #TO)]]         \
+  kernel void welford_reduction_pass2<TO>(             \
+      device const float3* partials [[buffer(0)]],     \
+      device TO* output [[buffer(1)]],                 \
+      device TO* output_mean [[buffer(2)]],            \
+      constant uint& num_partials [[buffer(3)]],       \
+      constant WelfordConfig& config [[buffer(4)]],    \
+      uint tid [[thread_position_in_threadgroup]],     \
+      uint tptg [[threads_per_threadgroup]],           \
+      uint simd_lane_id [[thread_index_in_simdgroup]], \
+      uint simdgroup_id [[simdgroup_index_in_threadgroup]]);
+
+REGISTER_WELFORD_PASS1(float);
+REGISTER_WELFORD_PASS1(half);
+REGISTER_WELFORD_PASS1(bfloat);
+
+REGISTER_WELFORD_PASS2(float);
+REGISTER_WELFORD_PASS2(half);
+REGISTER_WELFORD_PASS2(bfloat);
+
+REGISTER_WELFORD_OUTER(half, half);
+REGISTER_WELFORD_OUTER(half, float);
+REGISTER_WELFORD_OUTER(bfloat, bfloat);
+REGISTER_WELFORD_OUTER(bfloat, float);
+
+REGISTER_WELFORD_INNER(float, float);
+REGISTER_WELFORD_INNER(half, half);
+REGISTER_WELFORD_INNER(half, float);
+REGISTER_WELFORD_INNER(bfloat, bfloat);
+REGISTER_WELFORD_INNER(bfloat, float);
+
+#define REGISTER_WELFORD_INNER_THIN(TI, TO)                 \
+  template [[host_name("welford_inner_thin_" #TI "_" #TO)]] \
+  kernel void welford_reduction_inner_thin<TI, TO>(         \
+      constant TI * input [[buffer(0)]],                    \
+      device TO * output [[buffer(1)]],                     \
+      device TO * output_mean [[buffer(2)]],                \
+      constant uint2 & sizes [[buffer(3)]],                 \
+      constant WelfordConfig & config [[buffer(4)]],        \
+      uint gid [[thread_position_in_grid]]);
+
+REGISTER_WELFORD_INNER_THIN(float, float);
+REGISTER_WELFORD_INNER_THIN(half, half);
+REGISTER_WELFORD_INNER_THIN(half, float);
+REGISTER_WELFORD_INNER_THIN(bfloat, bfloat);
+REGISTER_WELFORD_INNER_THIN(bfloat, float);
+
+// Small-M variants: welford_outer with TG_Y matching M.
+// Avoids the 75-87% idle-thread waste of TG_Y=32 when M is 8 or 16.
+
+template [[host_name("welford_outer_8_float_float")]]
+kernel void welford_reduction_outer<float, float, 128, 8>(
+    constant float* input [[buffer(0)]],
+    device float* output [[buffer(1)]],
+    device float* output_mean [[buffer(2)]],
+    constant uint3& sizes [[buffer(3)]],
+    constant WelfordConfig& config [[buffer(4)]],
+    uint2 tid_tg [[thread_position_in_threadgroup]],
+    uint2 tg_pos [[threadgroup_position_in_grid]]);
+template [[host_name("welford_outer_8_half_half")]]
+kernel void welford_reduction_outer<half, half, 128, 8>(
+    constant half* input [[buffer(0)]],
+    device half* output [[buffer(1)]],
+    device half* output_mean [[buffer(2)]],
+    constant uint3& sizes [[buffer(3)]],
+    constant WelfordConfig& config [[buffer(4)]],
+    uint2 tid_tg [[thread_position_in_threadgroup]],
+    uint2 tg_pos [[threadgroup_position_in_grid]]);
+template [[host_name("welford_outer_8_half_float")]]
+kernel void welford_reduction_outer<half, float, 128, 8>(
+    constant half* input [[buffer(0)]],
+    device float* output [[buffer(1)]],
+    device float* output_mean [[buffer(2)]],
+    constant uint3& sizes [[buffer(3)]],
+    constant WelfordConfig& config [[buffer(4)]],
+    uint2 tid_tg [[thread_position_in_threadgroup]],
+    uint2 tg_pos [[threadgroup_position_in_grid]]);
+template [[host_name("welford_outer_8_bfloat_bfloat")]]
+kernel void welford_reduction_outer<bfloat, bfloat, 128, 8>(
+    constant bfloat* input [[buffer(0)]],
+    device bfloat* output [[buffer(1)]],
+    device bfloat* output_mean [[buffer(2)]],
+    constant uint3& sizes [[buffer(3)]],
+    constant WelfordConfig& config [[buffer(4)]],
+    uint2 tid_tg [[thread_position_in_threadgroup]],
+    uint2 tg_pos [[threadgroup_position_in_grid]]);
+template [[host_name("welford_outer_8_bfloat_float")]]
+kernel void welford_reduction_outer<bfloat, float, 128, 8>(
+    constant bfloat* input [[buffer(0)]],
+    device float* output [[buffer(1)]],
+    device float* output_mean [[buffer(2)]],
+    constant uint3& sizes [[buffer(3)]],
+    constant WelfordConfig& config [[buffer(4)]],
+    uint2 tid_tg [[thread_position_in_threadgroup]],
+    uint2 tg_pos [[threadgroup_position_in_grid]]);
+
+template [[host_name("welford_outer_16_float_float")]]
+kernel void welford_reduction_outer<float, float, 64, 16>(
+    constant float* input [[buffer(0)]],
+    device float* output [[buffer(1)]],
+    device float* output_mean [[buffer(2)]],
+    constant uint3& sizes [[buffer(3)]],
+    constant WelfordConfig& config [[buffer(4)]],
+    uint2 tid_tg [[thread_position_in_threadgroup]],
+    uint2 tg_pos [[threadgroup_position_in_grid]]);
+template [[host_name("welford_outer_16_half_half")]]
+kernel void welford_reduction_outer<half, half, 64, 16>(
+    constant half* input [[buffer(0)]],
+    device half* output [[buffer(1)]],
+    device half* output_mean [[buffer(2)]],
+    constant uint3& sizes [[buffer(3)]],
+    constant WelfordConfig& config [[buffer(4)]],
+    uint2 tid_tg [[thread_position_in_threadgroup]],
+    uint2 tg_pos [[threadgroup_position_in_grid]]);
+template [[host_name("welford_outer_16_half_float")]]
+kernel void welford_reduction_outer<half, float, 64, 16>(
+    constant half* input [[buffer(0)]],
+    device float* output [[buffer(1)]],
+    device float* output_mean [[buffer(2)]],
+    constant uint3& sizes [[buffer(3)]],
+    constant WelfordConfig& config [[buffer(4)]],
+    uint2 tid_tg [[thread_position_in_threadgroup]],
+    uint2 tg_pos [[threadgroup_position_in_grid]]);
+template [[host_name("welford_outer_16_bfloat_bfloat")]]
+kernel void welford_reduction_outer<bfloat, bfloat, 64, 16>(
+    constant bfloat* input [[buffer(0)]],
+    device bfloat* output [[buffer(1)]],
+    device bfloat* output_mean [[buffer(2)]],
+    constant uint3& sizes [[buffer(3)]],
+    constant WelfordConfig& config [[buffer(4)]],
+    uint2 tid_tg [[thread_position_in_threadgroup]],
+    uint2 tg_pos [[threadgroup_position_in_grid]]);
+template [[host_name("welford_outer_16_bfloat_float")]]
+kernel void welford_reduction_outer<bfloat, float, 64, 16>(
+    constant bfloat* input [[buffer(0)]],
+    device float* output [[buffer(1)]],
+    device float* output_mean [[buffer(2)]],
+    constant uint3& sizes [[buffer(3)]],
+    constant WelfordConfig& config [[buffer(4)]],
+    uint2 tid_tg [[thread_position_in_threadgroup]],
+    uint2 tg_pos [[threadgroup_position_in_grid]]);
