@@ -416,14 +416,14 @@ def generate_wheels_matrix(
                 else arch_version
             )
 
-            # TODO: Enable python 3.14 for rest
+            # TODO: Enable python 3.14 and 3.15 for rest
             if os not in [
                 "linux",
                 "linux-aarch64",
                 "linux-s390x",
                 "macos-arm64",
                 "windows",
-            ] and (python_version == "3.14" or python_version == "3.14t"):
+            ] and ("3.14" in python_version or "3.15" in python_version):
                 continue
 
             # TODO: Enable python 3.15 on non linux OSes
