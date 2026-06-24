@@ -1,0 +1,13 @@
+#pragma once
+#include <c10/metal/common.h>
+
+// Shared by LossOps.metal and LossOps.mm; layout must stay identical on both.
+struct FusedLossParams {
+  uint32_t numel; // filled by fused_loss_reduce
+  uint32_t has_weight; // filled by fused_loss_reduce
+  uint32_t aligned; // filled by fused_loss_reduce: all operands 4-elem aligned
+  uint32_t reduction; // ATen: 1=Mean, 2=Sum (set by caller)
+  float p0; // op scalar: beta/delta, clamp-lo
+  float p1; // op scalar: clamp-hi
+  uint32_t flag; // op flag: is_huber, ...
+};
