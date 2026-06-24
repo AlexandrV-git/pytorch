@@ -1,4 +1,5 @@
 # mypy: allow-untyped-defs
+import functools
 import logging
 import os
 import shutil
@@ -12,6 +13,16 @@ from ..cuda.compile_utils import _cutlass_include_paths
 
 
 log = logging.getLogger(__name__)
+
+
+@functools.cache
+def icpx_exist() -> bool:
+    """Return True if the SYCL compiler (icpx) is available."""
+    try:
+        _sycl_compiler()
+        return True
+    except RuntimeError:
+        return False
 
 
 def _sycl_compiler() -> str:
