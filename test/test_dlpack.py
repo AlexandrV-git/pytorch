@@ -26,6 +26,7 @@ from torch.testing._internal.common_utils import (
     skipIfTorchDynamo,
     TEST_WITH_ROCM,
     TestCase,
+    xfailIfTorchDynamo,
 )
 from torch.utils.dlpack import DLDeviceType, from_dlpack, to_dlpack
 
@@ -409,6 +410,38 @@ class TestTorchDlPack(TestCase):
         self.assertEqual(z.shape, (1,))
         # Stride normalization has been removed, strides should be preserved
         self.assertEqual(z.stride(), (3,))
+
+    @xfailIfTorchDynamo
+    @skipMeta
+    @onlyCPU
+    def test_from_dlpack_negative_strides(self, device):
+        # Before this fix, torch.from_dlpack() on a NumPy array with negative
+        # strides (e.g. arr[::-1]) aborted the process via std::terminate()
+        # instead of raising a Python exception.
+        # See https://github.com/pytorch/pytorch/issues/188023.
+        import numpy as np
+
+        # 1-D negative stride
+        a1 = np.arange(8.0)[::-1]
+        with self.assertRaisesRegex(ValueError, "Negative strides"):
+            torch.from_dlpack(a1)
+
+        # 2-D, one negative axis
+        a2 = np.arange(12.0).reshape(3, 4)[:, ::-1]
+        with self.assertRaisesRegex(ValueError, "Negative strides"):
+            torch.from_dlpack(a2)
+
+        # Regression: positive non-unit strides must still work and share memory
+        a3 = np.arange(16.0)[::2]
+        t3 = torch.from_dlpack(a3)
+        self.assertEqual(t3.tolist(), a3.tolist())
+        self.assertEqual(t3.data_ptr(), a3.ctypes.data)
+
+        # Regression: Fortran-order must still work and share memory
+        a4 = np.asfortranarray(np.arange(12.0).reshape(3, 4))
+        t4 = torch.from_dlpack(a4)
+        self.assertEqual(t4.tolist(), a4.tolist())
+        self.assertEqual(t4.data_ptr(), a4.ctypes.data)
 
     @skipMeta
     @onlyNativeDeviceTypes
