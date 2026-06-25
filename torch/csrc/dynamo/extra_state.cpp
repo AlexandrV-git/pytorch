@@ -23,8 +23,110 @@ bool use_lru = true;
 
 Py_ssize_t extra_index = -1;
 
-ExtraState::ExtraState(PyCodeObject* orig_code_arg)
-    : orig_code(orig_code_arg) {}
+namespace {
+
+ExtraState* get_live_extra_state_from_guard_manager(
+    const py::object& guard_manager_ref) {
+  py::object guard_manager = guard_manager_ref();
+  if (guard_manager.is_none() || !py::hasattr(guard_manager, "extra_state")) {
+    throw std::runtime_error(
+        "guard lookup stats are unavailable: guard manager is gone");
+  }
+
+  py::object extra_state = guard_manager.attr("extra_state");
+  if (extra_state.is_none()) {
+    throw std::runtime_error(
+        "guard lookup stats are unavailable: extra_state was cleared");
+  }
+  return extra_state.cast<ExtraState*>();
+}
+
+bool enable_guard_lookup_memo() {
+  py::object config_module = py::module_::import("torch._dynamo.config");
+  return config_module.attr("enable_guard_lookup_memo").cast<bool>();
+}
+
+} // namespace
+
+CacheEntry* ExtraState::get_first_entry() {
+  auto default_it = this->cache_entry_map.find(-1);
+  if (default_it != this->cache_entry_map.end() &&
+      !default_it->second.empty()) {
+    return &default_it->second.front();
+  }
+
+  for (auto& item : this->cache_entry_map) {
+    if (!item.second.empty()) {
+      return &item.second.front();
+    }
+  }
+  return nullptr;
+}
+
+ExtraState::ExtraState(PyCodeObject* orig_code_arg) : orig_code(orig_code_arg) {
+  if (enable_guard_lookup_memo()) {
+    last_success_receipt = torch::dynamo::create_guard_last_success_receipt();
+  }
+}
+
+py::dict ExtraState::get_guard_lookup_stats() const {
+  py::dict stats;
+  stats["actual_partial_receipt_created"] =
+      this->last_success_receipt != nullptr;
+  stats["actual_partial_enabled"] = this->last_success_receipt != nullptr &&
+          this->last_success_receipt->actual_partial_state ==
+              torch::dynamo::GuardPartialMemoState::Enabled
+      ? 1
+      : 0;
+  stats["actual_partial_candidate"] = this->last_success_receipt == nullptr
+      ? 0
+      : this->last_success_receipt->actual_partial_stability_tokens.size();
+  stats["actual_partial_token_count"] = this->last_success_receipt == nullptr
+      ? 0
+      : this->last_success_receipt->actual_partial_tokens.size();
+  stats["actual_partial_shadow_passes"] = this->last_success_receipt == nullptr
+      ? 0
+      : this->last_success_receipt->actual_partial_shadow_passes;
+  stats["actual_partial_hit"] = this->last_success_receipt == nullptr
+      ? 0
+      : this->last_success_receipt->actual_partial_hit;
+  stats["actual_partial_miss"] = this->last_success_receipt == nullptr
+      ? 0
+      : this->last_success_receipt->actual_partial_miss;
+  stats["slow_guard_fallback"] = this->last_success_receipt == nullptr
+      ? 0
+      : this->last_success_receipt->slow_guard_fallback;
+  py::dict actual_partial_disabled_reasons;
+  if (this->last_success_receipt != nullptr) {
+    for (const auto& item :
+         this->last_success_receipt->actual_partial_disabled_reasons) {
+      actual_partial_disabled_reasons[py::str(item.first)] = item.second;
+    }
+  }
+  stats["actual_partial_disabled_reasons"] = actual_partial_disabled_reasons;
+  return stats;
+}
+
+void ExtraState::reset_guard_lookup_stats() {
+  if (this->last_success_receipt == nullptr) {
+    this->last_success_receipt =
+        torch::dynamo::create_guard_last_success_receipt();
+    return;
+  }
+  this->last_success_receipt->actual_partial_shadow_passes = 0;
+  this->last_success_receipt->actual_partial_hit = 0;
+  this->last_success_receipt->actual_partial_miss = 0;
+  this->last_success_receipt->slow_guard_fallback = 0;
+  this->last_success_receipt->actual_partial_disabled_reasons.clear();
+  this->last_success_receipt->actual_partial_entry_key = nullptr;
+  this->last_success_receipt->actual_partial_root_key = nullptr;
+  this->last_success_receipt->actual_partial_self_object = nullptr;
+  this->last_success_receipt->actual_partial_self_type = nullptr;
+  this->last_success_receipt->actual_partial_state =
+      torch::dynamo::GuardPartialMemoState::Training;
+  this->last_success_receipt->actual_partial_stability_tokens.clear();
+  this->last_success_receipt->actual_partial_tokens.clear();
+}
 
 std::list<CacheEntry>& ExtraState::cache_entry_list(
     int64_t isolate_recompiles_id) {
@@ -63,6 +165,9 @@ void ExtraState::invalidate(
 
   CHECK(cache_entry->_owner == this);
   CHECK(cache_entry == &*cache_entry->_owner_loc);
+  if (this->last_success_receipt != nullptr) {
+    reset_guard_lookup_stats();
+  }
   cache_entry->invalidate(std::move(deleted_guard_manager));
   // Move the cache entry to the end of the list because these will always
   // return False.
@@ -201,6 +306,7 @@ static bool cache_entry_has_no_guards(
 // Returns the matching CacheEntry, or nullptr if no match.
 // Sets *guard_error = true if a guard evaluation exception occurred.
 static CacheEntry* lookup_in_list(
+    ExtraState* extra_state,
     std::list<CacheEntry>& entries,
     FrameLocalsMapping* f_locals,
     PyObject* backend,
@@ -220,8 +326,16 @@ static CacheEntry* lookup_in_list(
               torch::dynamo::run_root_guard_manager(
                       cache_entry.diff_guard_root_mgr, f_locals);
         } else {
-          valid = torch::dynamo::run_root_guard_manager(
-              cache_entry.root_mgr, f_locals);
+          auto* receipt = extra_state == nullptr
+              ? nullptr
+              : extra_state->last_success_receipt.get();
+          valid =
+              torch::dynamo::run_root_guard_manager_with_last_success_receipt(
+                  receipt,
+                  &cache_entry,
+                  cache_entry.root_mgr,
+                  f_locals,
+                  /*is_skip_guard_eval_unsafe=*/false);
         }
       } catch (py::error_already_set& e) {
         if (guard_error_hook) {
@@ -301,6 +415,7 @@ void lookup(
     auto it = extra_state->cache_entry_map.find(ids_to_search[i]);
     if (it != extra_state->cache_entry_map.end()) {
       found = lookup_in_list(
+          extra_state,
           it->second,
           f_locals,
           backend,
@@ -402,6 +517,20 @@ CacheEntry* create_cache_entry(
       py::cast(*new_iter, py::return_value_policy::reference);
   guard_manager.attr("extra_state") =
       py::cast(extra_state, py::return_value_policy::reference);
+  py::object guard_manager_ref =
+      py::module::import("weakref").attr("ref")(guard_manager);
+  guard_manager.attr("reset_guard_lookup_stats") =
+      py::cpp_function([guard_manager_ref]() {
+        ExtraState* live_extra_state =
+            get_live_extra_state_from_guard_manager(guard_manager_ref);
+        live_extra_state->reset_guard_lookup_stats();
+      });
+  guard_manager.attr("get_guard_lookup_stats") =
+      py::cpp_function([guard_manager_ref]() {
+        ExtraState* live_extra_state =
+            get_live_extra_state_from_guard_manager(guard_manager_ref);
+        return live_extra_state->get_guard_lookup_stats();
+      });
   return &*new_iter;
 }
 
