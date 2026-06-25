@@ -4598,6 +4598,14 @@ class TestMPS(TestCaseMPS):
 
         [helper(dtype) for dtype in [torch.float32, torch.int16, torch.int32, torch.uint8]]
 
+    @parametrize("op_name", ["cummax", "cummin"])
+    def test_cummax_cummin_complex_raises(self, op_name):
+        # Regression test for gh-188026.
+        x = torch.randn(8, dtype=torch.complex64, device="mps")
+        op = getattr(torch, op_name)
+        with self.assertRaisesRegex(RuntimeError, f'"{op_name}" not implemented for'):
+            op(x, 0)
+
     def _check_cumulative_op(self, op_name, shape, dim, dtype, noncontig_out=False):
         torch.manual_seed(0)
         op = getattr(torch, op_name)
