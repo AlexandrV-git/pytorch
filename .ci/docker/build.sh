@@ -79,6 +79,9 @@ elif [[ "$image" == *linter* ]]; then
 elif [[ "$image" == *riscv*cross* ]]; then
   # Use RISC-V cross-compilation specific Dockerfile
   DOCKERFILE="ubuntu-cross-riscv/Dockerfile"
+elif [[ "$image" == *riscv64* ]]; then
+  # Use RISC-V specific Dockerfile
+  DOCKERFILE="${OS}-riscv64/Dockerfile"
 fi
 
 tag=$(echo $image | awk -F':' '{print $2}')
@@ -281,6 +284,14 @@ case "$tag" in
     ;;
   pytorch-linux-noble-riscv64-py3.12-gcc14)
     GCC_VERSION=14
+    PYTHON_VERSION=3.12
+    OPENBLAS=yes
+    if [[ "$(uname -m)" != "riscv64" ]]; then
+      platform_flag="--platform linux/riscv64" # we are building using QEMU
+    fi
+    ;;
+  pytorch-linux-noble-riscv64-py3.12-gcc14-cross-build)
+    GCC_VERSION=14
     ;;
   *)
     # Catch-all for builds that are not hardcoded.
@@ -357,6 +368,7 @@ fi
 build_image() {
   docker buildx build \
        ${progress_flag} \
+       ${platform_flag:-} \
        ${cache_flag} \
        --build-arg "BUILD_ENVIRONMENT=${image}" \
        --build-arg "LLVMDEV=${LLVMDEV:-}" \
