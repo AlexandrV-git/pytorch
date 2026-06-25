@@ -373,6 +373,19 @@ post_grad_fusion_options: dict[str, dict[str, Any]] = {}
 # enable reordering pass for improving memory locality
 reorder_for_locality = True
 
+# Also run reorder_for_locality on training (non-inference) graphs.
+# reorder_for_locality is a semantics-preserving reorder: it walks the graph in
+# reverse and pulls each producer next to its sole consumer. The reorder is only
+# conditionally safe, so the pass guards the order-sensitive cases (RNG-state
+# consumers, collective wait nodes, nodes across a mutation-region boundary, the
+# copy_ mutation epilogue) and skips them. Default off to keep upstream training
+# behaviour unchanged.
+# This depends on reorder_for_locality above being on: setting this True while
+# reorder_for_locality is False does nothing (the master flag gates the pass).
+reorder_for_locality_in_training = (
+    os.environ.get("TORCHINDUCTOR_REORDER_LOCALITY_TRAINING", "0") == "1"
+)
+
 # Scale down Rn_BLOCK for better occupancy
 dynamic_scale_rblock = os.environ.get("TORCHINDUCTOR_DYNAMIC_SCALE_RBLOCK", "1") == "1"
 
