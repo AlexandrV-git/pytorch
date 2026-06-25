@@ -2629,8 +2629,11 @@ class TestMaxAutotune(TestCase):
             compile_results = torch.compile(func_test1, dynamic=False)(a, b, a, b)
             eager_results = func_test1(a, b, a, b)
             self.assertEqual(compile_results, eager_results, atol=0.05, rtol=0.05)
-            self.assertEqual(hits(), 4)
-            self.assertEqual(misses(), 4)
+            # XPU skips the Triton mm_plus_mm template (#184490, #173473)
+            # so no Triton module is generated or cached.
+            expected = 0 if GPU_TYPE == "xpu" else 4
+            self.assertEqual(hits(), expected)
+            self.assertEqual(misses(), expected)
 
     @fresh_cache()
     @unittest.skipIf(
@@ -2812,7 +2815,10 @@ class TestMaxAutotune(TestCase):
 
                 if max_autotune:
                     self.assertIn(ExternKernelCaller, choice_types_seen)
-                    self.assertIn(TritonTemplateCaller, choice_types_seen)
+                    # XPU skips the Triton mm_plus_mm template due to
+                    # accuracy issues (#184490, #173473).
+                    if not (op == "mm_plus_mm" and GPU_TYPE == "xpu"):
+                        self.assertIn(TritonTemplateCaller, choice_types_seen)
                 else:
                     self.assertIn(ExternKernelCaller, choice_types_seen)
                     self.assertNotIn(TritonTemplateCaller, choice_types_seen)
