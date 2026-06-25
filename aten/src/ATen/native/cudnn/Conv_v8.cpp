@@ -582,18 +582,22 @@ auto get_generator_sources(
     const bool allow_tf32,
     const cudnnBackendHeurMode_t heur_mode,
     const bool heuristic,
-    const bool fallback) {
+    const bool fallback,
+    const bool get_all_heuristic_configs = false) {
   // Method for engine config generator based on heuristics
   const auto heurgen_method =
-      [/*&desc,*/ &x, deterministic, allow_tf32, heur_mode](
-          cudnn_frontend::OperationGraph& opGraph)
+      [/*&desc,*/ &x,
+       deterministic,
+       allow_tf32,
+       heur_mode,
+       get_all_heuristic_configs](cudnn_frontend::OperationGraph& opGraph)
       -> cudnn_frontend::EngineConfigList {
     auto heuristics = cudnn_frontend::EngineHeuristicsBuilder()
                           .setOperationGraph(opGraph)
                           .setHeurMode(heur_mode)
                           .build();
-    auto& engine_configs =
-        heuristics.getEngineConfig(heuristics.getEngineConfigCount());
+    auto& engine_configs = heuristics.getEngineConfig(
+        get_all_heuristic_configs ? heuristics.getEngineConfigCount() : 1);
     cudnn_frontend::EngineConfigList filtered_configs;
     filterEngineConfigs(
         engine_configs,
@@ -754,7 +758,14 @@ auto get_plans_from_find(
   // We don't care about getting the best ordering of algos if we're roing to
   // run all of them
   auto sources = get_generator_sources(
-      desc, x, deterministic, allow_tf32, CUDNN_HEUR_MODE_INSTANT, true, true);
+      desc,
+      x,
+      deterministic,
+      allow_tf32,
+      CUDNN_HEUR_MODE_INSTANT,
+      true,
+      true,
+      true);
   cudnn_frontend::EngineConfigGenerator generator(
       sources.size(), sources.data());
   cudnn_frontend::executionPlans_t valid_plans;
@@ -809,6 +820,7 @@ auto get_plans_from_find_fused(
       allow_tf32,
       CUDNN_HEUR_MODE_INSTANT,
       true,
+      true,
       true);
   cudnn_frontend::EngineConfigGenerator generator(
       sources.size(), sources.data());
@@ -852,7 +864,8 @@ auto get_configs_from_heuristics(
     const IntArrayRef dilation,
     const bool deterministic,
     const bool allow_tf32,
-    const bool fallback) {
+    const bool fallback,
+    const bool get_all_heuristic_configs = false) {
   auto opGraph =
       build_opgraph(handle, desc, x, y, w, key, padding, stride, dilation);
   opgraph_tag = opGraph.getTag();
@@ -860,12 +873,18 @@ auto get_configs_from_heuristics(
       ? CUDNN_HEUR_MODE_B
       : CUDNN_HEUR_MODE_INSTANT;
   auto sources = get_generator_sources(
-      desc, x, deterministic, allow_tf32, heuristic_mode, !fallback, fallback);
+      desc,
+      x,
+      deterministic,
+      allow_tf32,
+      heuristic_mode,
+      !fallback,
+      fallback,
+      get_all_heuristic_configs);
 
   cudnn_frontend::EngineConfigGenerator generator(
       sources.size(), sources.data());
-  auto configs = generator.generate_engine_config(opGraph);
-  return configs;
+  return generator.generate_engine_config(opGraph);
 }
 
 auto get_configs_from_heuristics_fused(
@@ -883,7 +902,8 @@ auto get_configs_from_heuristics_fused(
     const IntArrayRef dilation,
     const bool deterministic,
     const bool allow_tf32,
-    const bool fallback) {
+    const bool fallback,
+    const bool get_all_heuristic_configs = false) {
   auto opGraph = build_opgraph_fused(
       handle, x, y, w, z, b, alpha, key, padding, stride, dilation);
   opgraph_tag = opGraph.getTag();
@@ -897,7 +917,8 @@ auto get_configs_from_heuristics_fused(
       allow_tf32,
       heuristic_mode,
       !fallback,
-      fallback);
+      fallback,
+      get_all_heuristic_configs);
 
   cudnn_frontend::EngineConfigGenerator generator(
       sources.size(), sources.data());
@@ -953,7 +974,8 @@ void try_plans_fused(
 }
 
 bool try_configs(
-    cudnn_frontend::EngineConfigList& configs,
+    cudnn_frontend::EngineConfigList::iterator configs_begin,
+    cudnn_frontend::EngineConfigList::iterator configs_end,
     const std::string& opgraph_tag,
     const CacheKeyWrapper& key,
     const cudnnHandle_t handle,
@@ -961,8 +983,10 @@ bool try_configs(
     const Tensor& y,
     const Tensor& w,
     const cudnnBackendDescriptorType_t operation) {
-  for (auto& config : configs) {
+  for (auto config_iter = configs_begin; config_iter != configs_end;
+       ++config_iter) {
     try {
+      auto& config = *config_iter;
       auto plan = cudnn_frontend::ExecutionPlanBuilder()
                       .setHandle(handle)
                       .setEngineConfig(config, opgraph_tag)
@@ -983,7 +1007,8 @@ bool try_configs(
 }
 
 bool try_configs_fused(
-    cudnn_frontend::EngineConfigList& configs,
+    cudnn_frontend::EngineConfigList::iterator configs_begin,
+    cudnn_frontend::EngineConfigList::iterator configs_end,
     const std::string& opgraph_tag,
     const CacheKeyFusedWrapper& key,
     const cudnnHandle_t handle,
@@ -992,8 +1017,10 @@ bool try_configs_fused(
     const Tensor& w,
     const Tensor& z,
     const Tensor& b) {
-  for (auto& config : configs) {
+  for (auto config_iter = configs_begin; config_iter != configs_end;
+       ++config_iter) {
     try {
+      auto& config = *config_iter;
       auto plan = cudnn_frontend::ExecutionPlanBuilder()
                       .setHandle(handle)
                       .setEngineConfig(config, opgraph_tag)
@@ -1011,6 +1038,41 @@ bool try_configs_fused(
     }
   }
   return false;
+}
+
+bool try_configs(
+    cudnn_frontend::EngineConfigList& configs,
+    const std::string& opgraph_tag,
+    const CacheKeyWrapper& key,
+    const cudnnHandle_t handle,
+    const Tensor& x,
+    const Tensor& y,
+    const Tensor& w,
+    const cudnnBackendDescriptorType_t operation) {
+  return try_configs(
+      configs.begin(),
+      configs.end(),
+      opgraph_tag,
+      key,
+      handle,
+      x,
+      y,
+      w,
+      operation);
+}
+
+bool try_configs_fused(
+    cudnn_frontend::EngineConfigList& configs,
+    const std::string& opgraph_tag,
+    const CacheKeyFusedWrapper& key,
+    const cudnnHandle_t handle,
+    const Tensor& x,
+    const Tensor& y,
+    const Tensor& w,
+    const Tensor& z,
+    const Tensor& b) {
+  return try_configs_fused(
+      configs.begin(), configs.end(), opgraph_tag, key, handle, x, y, w, z, b);
 }
 
 void run_single_conv(
@@ -1049,7 +1111,7 @@ void run_single_conv(
   }
   if (!benchmark) {
     std::string opgraph_tag; // extra data needed for errata filter
-    // heuristic configs
+    // top config from heuristic
     cudnn_frontend::EngineConfigList configs = get_configs_from_heuristics(
         handle,
         operation,
@@ -1064,8 +1126,43 @@ void run_single_conv(
         deterministic,
         allow_tf32,
         false);
-    if (try_configs(configs, opgraph_tag, key, handle, x, y, w, operation)) {
-      return;
+    if (!configs.empty()) {
+      if (try_configs(configs, opgraph_tag, key, handle, x, y, w, operation)) {
+        return;
+      }
+      // all heuristic configs
+      configs = get_configs_from_heuristics(
+          handle,
+          operation,
+          opgraph_tag,
+          x,
+          y,
+          w,
+          key,
+          padding,
+          stride,
+          dilation,
+          deterministic,
+          allow_tf32,
+          false,
+          true);
+      auto configs_begin = configs.begin();
+      // The top-config path already tried the first filtered heuristic config.
+      if (configs_begin != configs.end()) {
+        configs_begin += 1;
+      }
+      if (try_configs(
+              configs_begin,
+              configs.end(),
+              opgraph_tag,
+              key,
+              handle,
+              x,
+              y,
+              w,
+              operation)) {
+        return;
+      }
     }
     // fallback configs
     configs = get_configs_from_heuristics(
@@ -1149,7 +1246,7 @@ void run_fused_conv(
   }
   if (!benchmark) {
     std::string opgraph_tag; // extra data needed for errata filter
-    // heuristic configs
+    // top heuristic config
     cudnn_frontend::EngineConfigList configs =
         get_configs_from_heuristics_fused(
             handle,
@@ -1167,8 +1264,46 @@ void run_fused_conv(
             deterministic,
             allow_tf32,
             false);
-    if (try_configs_fused(configs, opgraph_tag, key, handle, x, y, w, z, b)) {
-      return;
+    if (!configs.empty()) {
+      if (try_configs_fused(configs, opgraph_tag, key, handle, x, y, w, z, b)) {
+        return;
+      }
+      // all heuristic configs
+      configs = get_configs_from_heuristics_fused(
+          handle,
+          opgraph_tag,
+          x,
+          y,
+          w,
+          z,
+          b,
+          alpha,
+          key,
+          padding,
+          stride,
+          dilation,
+          deterministic,
+          allow_tf32,
+          false,
+          true);
+      auto configs_begin = configs.begin();
+      // The top-config path already tried the first filtered heuristic config.
+      if (configs_begin != configs.end()) {
+        configs_begin += 1;
+      }
+      if (try_configs_fused(
+              configs_begin,
+              configs.end(),
+              opgraph_tag,
+              key,
+              handle,
+              x,
+              y,
+              w,
+              z,
+              b)) {
+        return;
+      }
     }
     // fallback configs
     configs = get_configs_from_heuristics_fused(
